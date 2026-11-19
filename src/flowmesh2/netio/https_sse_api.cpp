@@ -113,6 +113,29 @@ FILE* CreatePem(const std::string& path, mode_t mode)
     return file;
 }
 
+bool LoadDevKey(SSL_CTX* ctx, const std::string& path)
+{
+    const int fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (fd < 0) return false;
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || ((info.st_mode & 07777) != 0600 && ::fchmod(fd, 0600) != 0)) {
+        ::close(fd);
+        return false;
+    }
+    FILE* file{::fdopen(fd, "rb")};
+    if (file == nullptr) {
+        ::close(fd);
+        return false;
+    }
+    // Read the same file whose mode we checked. Dev keys are unencrypted PEM.
+    EVP_PKEY* key{PEM_read_PrivateKey(file, nullptr, [](char*, int, int, void*) { return 0; }, nullptr)};
+    std::fclose(file);
+    if (key == nullptr) return false;
+    const bool loaded{SSL_CTX_use_PrivateKey(ctx, key) == 1};
+    EVP_PKEY_free(key);
+    return loaded;
+}
+
 } // namespace
 
 struct HttpsSseApi::Impl {
@@ -286,8 +309,9 @@ Result<void> HttpsSseApi::Impl::SetupTls()
     const std::string key_path{use_dev_files ? cfg.self_signed_dir + "/api.key" : cfg.key_file};
     // Only a new datadir needs a new identity. A partial or invalid pair is a startup error.
     if (use_dev_files && MissingFile(cert_path) && MissingFile(key_path)) return MakeSelfSigned(cert_path, key_path);
-    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1 ||
-        SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
+    const bool key_loaded{use_dev_files ? LoadDevKey(ctx, key_path) : SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) == 1};
+    if (!key_loaded || SSL_CTX_check_private_key(ctx) != 1) {
         return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
     }
     X509* cert{SSL_CTX_get0_certificate(ctx)};

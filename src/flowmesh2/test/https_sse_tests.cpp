@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -585,6 +586,26 @@ BOOST_AUTO_TEST_CASE(a_missing_dev_key_is_reported_without_replacing_the_certifi
     RequireRefusal(HttpsSseApi::Create(config, rig.node->Api()), ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE, "incomplete pair");
     BOOST_CHECK(!fs::exists(key));
     BOOST_CHECK_EQUAL(read_certificate(), before);
+}
+
+BOOST_AUTO_TEST_CASE(a_saved_dev_identity_is_reused_and_its_key_is_private)
+{
+    Rig rig;
+    const std::string fingerprint{rig.api->CertificateFingerprint()};
+    rig.api->Stop();
+    const std::string key{fs::PathToString(rig.dir / fs::u8path("api.key"))};
+    BOOST_REQUIRE_EQUAL(::chmod(key.c_str(), 0644), 0);
+
+    HttpsSseConfig config;
+    config.profile = rig.node->Profile();
+    config.dev_self_signed = true;
+    config.self_signed_dir = fs::PathToString(rig.dir);
+    Result<std::unique_ptr<HttpsSseApi>> restarted{HttpsSseApi::Create(config, rig.node->Api())};
+    RequireOk(restarted, "reload saved TLS identity");
+    BOOST_CHECK_EQUAL((*restarted)->CertificateFingerprint(), fingerprint);
+    struct stat info{};
+    BOOST_REQUIRE_EQUAL(::stat(key.c_str(), &info), 0);
+    BOOST_CHECK_EQUAL(info.st_mode & 0777, 0600);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
