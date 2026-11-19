@@ -488,11 +488,15 @@ if(BUILD_FLOWMESH2)
   set_tests_properties(flowmesh2_unit PROPERTIES LABELS "flowmesh2;isolated;outline")
   fm2_test_timeout(flowmesh2_unit 120)
 
+  # The inventory runs Boost twice. Each child gets the same budget as the
+  # standalone unit test, including the sanitizer multiplier.
+  get_test_property(flowmesh2_unit TIMEOUT fm2_boost_run_timeout)
   add_test(NAME flowmesh2_inventory
     COMMAND ${Python3_EXECUTABLE} -I -B ${FM2_CONTRIB}/check_inventory.py
       --binary $<TARGET_FILE:test_flowmesh2>
       --inventory ${CMAKE_CURRENT_SOURCE_DIR}/test/INVENTORY.txt
       --workdir ${FM2_TEST_TMP}/inventory
+      --run-timeout=${fm2_boost_run_timeout}
       --selftest
   )
   set_tests_properties(flowmesh2_inventory PROPERTIES LABELS "flowmesh2;isolated;outline;lint")

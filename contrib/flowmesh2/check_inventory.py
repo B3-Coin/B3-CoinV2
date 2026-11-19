@@ -87,13 +87,13 @@ def list_cases(binary):
     return cases, disabled
 
 
-def run_cases(binary, log_path, extra_args=()):
+def run_cases(binary, log_path, extra_args=(), *, timeout):
     """Run the binary with an XML log; return (returncode, executed, skipped)."""
     if os.path.exists(log_path):
         os.remove(log_path)
     args = [binary, *extra_args, "--log_format=XML", "--log_level=test_suite",
             f"--log_sink={log_path}", "--report_level=no"]
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     executed = []
     skipped = []
     if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
@@ -152,7 +152,7 @@ def write_lines(path, header, cases):
             f.write(case + "\n")
 
 
-def selftest(binary, inventory_path, workdir, listed, disabled, full_run):
+def selftest(binary, inventory_path, workdir, listed, disabled, full_run, timeout):
     """Every doctored scenario must produce at least one problem."""
     cases, problems = read_inventory(inventory_path)
     if problems or len(cases) < 2:
@@ -181,7 +181,7 @@ def selftest(binary, inventory_path, workdir, listed, disabled, full_run):
         expect(name, compare(inv, inv_problems, listed, disabled, full_run), needle)
     # A run in which one listed case does not execute.
     first = cases[0]
-    partial = run_cases(binary, os.path.join(workdir, "run-without-first-case.xml"), [f"--run_test=!{first}"])
+    partial = run_cases(binary, os.path.join(workdir, "run-without-first-case.xml"), [f"--run_test=!{first}"], timeout=timeout)
     expect(f"case_not_executed ({first})", compare(cases, [], listed, disabled, partial),
            f"{first}: listed but did not execute")
     return failures
@@ -193,15 +193,18 @@ def main():
     parser.add_argument("--inventory", required=True)
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--run-timeout", type=int, default=RUN_TIMEOUT_S, help="seconds allowed for each Boost test run")
     args = parser.parse_args()
+    if args.run_timeout < 1:
+        parser.error("--run-timeout must be positive")
 
     os.makedirs(args.workdir, exist_ok=True)
     listed, disabled = list_cases(args.binary)
-    full_run = run_cases(args.binary, os.path.join(args.workdir, "run-full.xml"))
+    full_run = run_cases(args.binary, os.path.join(args.workdir, "run-full.xml"), timeout=args.run_timeout)
 
     failures = []
     if args.selftest:
-        failures += selftest(args.binary, args.inventory, args.workdir, listed, disabled, full_run)
+        failures += selftest(args.binary, args.inventory, args.workdir, listed, disabled, full_run, args.run_timeout)
 
     inventory, inventory_problems = read_inventory(args.inventory)
     problems = compare(inventory, inventory_problems, listed, disabled, full_run)
