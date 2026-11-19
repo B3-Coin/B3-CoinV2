@@ -12,6 +12,7 @@
 #include <modern/asset_output.h>
 #include <modern/asset_validation.h>
 #include <modern/chain_domain.h>
+#include <modern/fm2_regtest_vault.h>
 #include <modern/mpa.h>
 #include <node/blockstorage.h>
 #include <node/flowmesh_vault_index.h>
@@ -622,6 +623,10 @@ bool CheckFlowMeshVaultTransaction(
         }
         if (view->policy_type ==
             static_cast<uint16_t>(modern::PolicyType::DEX_VAULT)) {
+            if (modern::IsFm2RegtestVault(*view, params)) {
+                error = "FlowMesh V2 regtest vault has no spend rules";
+                return false;
+            }
             const auto vault_params{modern::ParseVaultParams(view->policy_params)};
             if (!vault_params ||
                 !modern::CheckVaultParams(view->policy_commitment,

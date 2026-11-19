@@ -31,6 +31,7 @@
  *    "network": {"chain": "regtest", "magic": hex4, "domain": hex32},
  *    "mesh_magic": hex4,
  *    "base": {"height": n, "hash": hex32}, "facts_start": {"height": n, "index": n},
+ *    "b3_regtest_vault": optional hex32 for a native B3 regtest feed,
  *    "seats": [{"index": i, "bls_pubkey": hex48, "pop": hex96,
  *               "mesh": {"address": ip, "port": n}, "api": {"address": ip, "port": n},
  *               "endpoint_record": {"transport_key": hex32, "valid_from_epoch": n,
@@ -87,6 +88,7 @@ struct GenesisDoc {
     std::vector<GenesisSeat> seats;
     std::map<std::string, AssetId> assets;
     std::vector<GenesisMarket> markets;
+    std::optional<uint256> b3_regtest_vault;
 
     std::string Json() const;
     static Result<GenesisDoc> Parse(std::string_view json);

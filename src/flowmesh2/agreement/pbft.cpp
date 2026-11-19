@@ -25,11 +25,6 @@ namespace {
 constexpr Error Invalid(std::string_view detail) { return Error{ErrorCode::INVALID_INPUT, detail}; }
 constexpr Error Order(std::string_view detail) { return Error{ErrorCode::ORDER_VIOLATION, detail}; }
 
-FactCursor FactCursorOf(const Fact& fact)
-{
-    return std::visit([](const auto& f) { return f.cursor; }, fact);
-}
-
 } // namespace
 
 // ---- PbftSafetyRules -----------------------------------------------------------
@@ -530,28 +525,7 @@ Result<void> PbftAgreement::CheckFacts(const Proposal& proposal)
     const std::shared_ptr<const state::HeadView> head{m_owner.Head()};
     const FactCursor from{head->Header().facts_to};
     if (proposal.header.facts_from != from) return Error{ErrorCode::STALE_PARENT, PBFT_PARENT};
-    Result<chain::PollReply> reply{m_adapter.Poll(from, MAX_SLOT_FACTS)};
-    if (!reply.has_value()) return reply.error();
-    switch (reply->Status()) {
-    case chain::PollStatus::BUSY: return Error{ErrorCode::BUSY, "the chain adapter answered BUSY"};
-    case chain::PollStatus::NEED_DATA: return Error{ErrorCode::NEED_DATA, "the chain adapter has no data at the cursor"};
-    case chain::PollStatus::AUTHORITY_CHANGED: return Error{ErrorCode::AUTHORITY_CHANGED, chain::CHAIN_AUTHORITY_CHANGED};
-    case chain::PollStatus::FACTS: break;
-    }
-    const chain::FactBatch& batch{*reply->Batch()};
-    if (batch.to < proposal.header.facts_to) return Error{ErrorCode::NEED_DATA, "this seat's chain is behind the proposal's facts"};
-    // Exactly the facts in [facts_from, facts_to), in order, byte for byte.
-    size_t i{0};
-    for (const Fact& fact : batch.facts) {
-        if (FactCursorOf(fact) >= proposal.header.facts_to) break;
-        if (i >= proposal.body.facts.size()) return Error{ErrorCode::VERIFY_FAILED, PBFT_FACTS_MISMATCH};
-        const Result<std::vector<unsigned char>> bytes{EncodeFact(fact)};
-        if (!bytes.has_value()) return bytes.error();
-        if (*bytes != proposal.body.facts[i]) return Error{ErrorCode::VERIFY_FAILED, PBFT_FACTS_MISMATCH};
-        ++i;
-    }
-    if (i != proposal.body.facts.size()) return Error{ErrorCode::VERIFY_FAILED, PBFT_FACTS_MISMATCH};
-    return Ok();
+    return chain::CheckSlotFacts(m_adapter, from, proposal.header.facts_to, proposal.body.facts, PBFT_FACTS_MISMATCH);
 }
 
 Result<void> PbftAgreement::OnProposal(uint32_t from, Proposal proposal)

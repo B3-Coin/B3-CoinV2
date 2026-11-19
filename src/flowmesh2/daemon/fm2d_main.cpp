@@ -10,6 +10,7 @@
 #include <flowmesh2/net/sync.h>
 #include <flowmesh2/net/tcp_mesh.h>
 #include <flowmesh2/netio/api_json.h>
+#include <flowmesh2/netio/b3_regtest_feed.h>
 #include <flowmesh2/netio/genesis_doc.h>
 #include <flowmesh2/seat/seat_node.h>
 #include <flowmesh2/storage/file_journal.h>
@@ -39,9 +40,9 @@
 #include <vector>
 
 /** fm2d: one FlowMesh V2 seat as a process (stage 2 step 5, M5-NODE-01;
- * ARCHITECTURE.md O-105). REGTEST only in this stage: the chain source is
- * the shared dev chain file (dev/dev_chain_file.h, DEV ONLY), fed through
- * B3dFinalizedAdapter. The budget is the unlimited dev budget, and the
+ * ARCHITECTURE.md O-105). REGTEST only: B3dFinalizedAdapter consumes either
+ * the native B3 finalized feed over loopback RPC or the shared synthetic
+ * chain file. The budget is the unlimited dev budget, and the
  * seat serves the HTTPS + SSE API itself (N-R11 deferred, O-104).
  *
  *   fm2d --datadir <dir> --genesis <genesis.json> --seat <index> --keys <dir>
@@ -80,8 +81,9 @@ void OnSignal(int) { (void)(*g_interrupt)(); }
 int Usage(std::string_view problem)
 {
     std::cerr << "fm2d: " << problem << "\n"
-              << "usage: fm2d --datadir <dir> --genesis <genesis.json> --seat <i> --keys <dir> --devchain <file>\n"
-              << "            [--dev-finality-depth <blocks>]\n"
+              << "usage: fm2d --datadir <dir> --genesis <genesis.json> --seat <i> --keys <dir>\n"
+              << "            (--devchain <file> [--dev-finality-depth <blocks>] |\n"
+              << "             --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>])\n"
               << "            [--listen <ip>] [--mesh-port <port>] [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms <ms>] [--log console|file|both]\n";
     return 2;
 }
@@ -152,6 +154,9 @@ struct Options {
     fs::path keys;
     fs::path devchain;
     uint32_t dev_finality_depth{0};
+    std::optional<uint16_t> b3_rpc_port;
+    fs::path b3_cookie;
+    std::optional<uint32_t> b3_depth;
     std::string listen{"127.0.0.1"};
     std::optional<uint16_t> mesh_port;
     std::string api_bind{"127.0.0.1"};
@@ -195,6 +200,16 @@ int main(int argc, char** argv)
             const std::optional<uint64_t> depth{ParseU64(value)};
             if (!depth || *depth > std::numeric_limits<uint32_t>::max()) return Usage("bad dev finality depth");
             opt.dev_finality_depth = static_cast<uint32_t>(*depth);
+        } else if (arg == "--b3-rpc-port") {
+            const auto port{ParseU64(value)};
+            if (!port || *port == 0 || *port > 65'535) return Usage("bad B3 RPC port");
+            opt.b3_rpc_port = static_cast<uint16_t>(*port);
+        } else if (arg == "--b3-cookie") {
+            opt.b3_cookie = fs::PathFromString(value);
+        } else if (arg == "--b3-depth") {
+            const auto depth{ParseU64(value)};
+            if (!depth || *depth > std::numeric_limits<int32_t>::max()) return Usage("bad B3 depth");
+            opt.b3_depth = static_cast<uint32_t>(*depth);
         } else if (arg == "--listen") {
             opt.listen = value;
         } else if (arg == "--mesh-port") {
@@ -219,8 +234,13 @@ int main(int argc, char** argv)
             return Usage("unknown option " + std::string{arg});
         }
     }
-    if (opt.datadir.empty() || opt.genesis.empty() || !opt.seat_given || opt.keys.empty() || opt.devchain.empty()) {
-        return Usage("--datadir, --genesis, --seat, --keys and --devchain are required");
+    if (opt.datadir.empty() || opt.genesis.empty() || !opt.seat_given || opt.keys.empty()) {
+        return Usage("--datadir, --genesis, --seat and --keys are required");
+    }
+    const bool native{opt.b3_rpc_port.has_value()};
+    if (native ? (!opt.devchain.empty() || opt.b3_cookie.empty() || opt.dev_finality_depth != 0)
+               : (opt.devchain.empty() || !opt.b3_cookie.empty() || opt.b3_depth.has_value())) {
+        return Usage("choose a synthetic chain file or the B3 regtest RPC port and cookie");
     }
     std::error_code ec;
     fs::create_directories(opt.datadir, ec);
@@ -244,6 +264,7 @@ int main(int argc, char** argv)
     if (!genesis_text.has_value()) return Usage("cannot read " + fs::PathToString(opt.genesis));
     const Result<netio::GenesisDoc> doc{netio::GenesisDoc::Parse(*genesis_text)};
     if (!doc.has_value()) return Fail("genesis", doc.error());
+    if (native != doc->b3_regtest_vault.has_value()) return Usage("the chain source must match the genesis vault mode");
     if (opt.seat >= doc->seats.size()) return Usage("--seat is outside the genesis seats");
     const Result<ProfileParams> profile{DevRegtestProfile(ChainType::REGTEST)};
     if (!profile.has_value()) return Fail("profile", profile.error());
@@ -273,11 +294,29 @@ int main(int argc, char** argv)
 
     // The shared dev file has no B3 node behind it. Derive parent links and
     // pin each synthetic block on arrival. The adapter still enforces depth.
+    // The native RPC filters for both durable finality and depth on the B3 tip.
     Result<std::unique_ptr<chain::B3dFinalizedAdapter>> adapter{
         chain::B3dFinalizedAdapter::Create(doc->network, chain::B3dAdapterConfig{.min_depth = opt.dev_finality_depth}, authority, *seats, doc->base)};
     if (!adapter.has_value()) return Fail("chain adapter", adapter.error());
+    const std::string_view chain_source{native ? "B3 regtest chain" : "dev chain"};
+    std::optional<netio::B3RegtestFeed> b3_feed;
+    if (native) {
+        b3_feed.emplace(*opt.b3_rpc_port, opt.b3_cookie, *doc->b3_regtest_vault, opt.b3_depth.value_or(chain::FINALIZED_MIN_DEPTH));
+        // Load the eligible prefix before journal recovery and agreement creation.
+        for (;;) {
+            Result<size_t> count{b3_feed->Poll(**adapter)};
+            if (!count.has_value()) return Fail(chain_source, count.error());
+            if (interrupt) return 0;
+            if (*count < netio::B3RegtestFeed::BATCH_SIZE) break;
+        }
+    }
     dev::DevChainTail tail{opt.devchain};
     const auto feed_chain{[&]() -> Result<bool> {
+        if (b3_feed) {
+            Result<size_t> count{b3_feed->Poll(**adapter)};
+            if (!count.has_value()) return count.error();
+            return Ok(*count != 0);
+        }
         Result<std::vector<dev::DevChainBlock>> blocks{tail.Poll()};
         if (!blocks.has_value()) return blocks.error();
         if (blocks->empty()) return Ok(false);
@@ -294,7 +333,9 @@ int main(int argc, char** argv)
         }
         return Ok(before < (*adapter)->End());
     }};
-    if (const Result<bool> fed{feed_chain()}; !fed.has_value()) return Fail("dev chain", fed.error());
+    if (!native) {
+        if (const Result<bool> fed{feed_chain()}; !fed.has_value()) return Fail(chain_source, fed.error());
+    }
     Result<std::unique_ptr<dev::UnlimitedDevBudget>> budget{dev::UnlimitedDevBudget::Create(*profile)};
     if (!budget.has_value()) return Fail("budget", budget.error());
 
@@ -321,6 +362,7 @@ int main(int argc, char** argv)
     config.ikm.assign(ikm->begin(), ikm->end());
     config.max_replies = 256;
     config.pbft.idle_grace_ms = opt.heartbeat_ms;
+    config.require_local_chain = native;
     uint64_t stream_epoch{0};
     GetRandBytes(std::span<unsigned char>{reinterpret_cast<unsigned char*>(&stream_epoch), sizeof(stream_epoch)});
     config.stream_epoch = stream_epoch == 0 ? 1 : stream_epoch;
@@ -388,11 +430,11 @@ int main(int argc, char** argv)
     int exit_code{0};
     while (!interrupt) {
         const uint64_t now{now_ms()};
-        if (now - last_chain_poll_ms >= 50) {
+        if (now - last_chain_poll_ms >= (native ? 250U : 50U)) {
             last_chain_poll_ms = now;
             if (const Result<bool> fed{feed_chain()}; !fed.has_value()) {
                 // The tail has already consumed the fetched batch. Stop before another slot can use a partial feed.
-                exit_code = Fail("dev chain", fed.error());
+                exit_code = Fail(chain_source, fed.error());
                 break;
             } else if (*fed) {
                 (*node)->OnLocalWork();

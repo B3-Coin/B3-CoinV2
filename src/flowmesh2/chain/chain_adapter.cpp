@@ -117,4 +117,31 @@ Result<void> ChainAdapter::CheckAuthority(const AuthorityVersion& expected) cons
     return Ok();
 }
 
+Result<void> CheckSlotFacts(ChainAdapter& adapter, const FactCursor& from, const FactCursor& to,
+                            std::span<const std::vector<unsigned char>> originals, std::string_view mismatch)
+{
+    if (to < from) return Invalid(BATCH_REVERSED);
+    Result<PollReply> reply{adapter.Poll(from, MAX_SLOT_FACTS)};
+    if (!reply.has_value()) return reply.error();
+    switch (reply->Status()) {
+    case PollStatus::BUSY: return Error{ErrorCode::BUSY, "the chain adapter answered BUSY"};
+    case PollStatus::NEED_DATA: return Error{ErrorCode::NEED_DATA, "the chain adapter has no data at the cursor"};
+    case PollStatus::AUTHORITY_CHANGED: return Error{ErrorCode::AUTHORITY_CHANGED, CHAIN_AUTHORITY_CHANGED};
+    case PollStatus::FACTS: break;
+    }
+    const FactBatch& batch{*reply->Batch()};
+    if (batch.to < to) return Error{ErrorCode::NEED_DATA, "this seat's chain is behind the slot's facts"};
+    size_t index{0};
+    for (const Fact& fact : batch.facts) {
+        if (CursorOf(fact) >= to) break;
+        if (index >= originals.size()) return Error{ErrorCode::VERIFY_FAILED, mismatch};
+        const Result<std::vector<unsigned char>> bytes{EncodeFact(fact)};
+        if (!bytes.has_value()) return bytes.error();
+        if (*bytes != originals[index]) return Error{ErrorCode::VERIFY_FAILED, mismatch};
+        ++index;
+    }
+    if (index != originals.size()) return Error{ErrorCode::VERIFY_FAILED, mismatch};
+    return Ok();
+}
+
 } // namespace flowmesh2::chain

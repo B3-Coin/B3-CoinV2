@@ -3,11 +3,16 @@
 // file COPYING or https://opensource.org/license/mit/.
 
 #include <chain.h>
+#include <coins.h>
 #include <consensus/era.h>
 #include <flowmesh/market.h>
 #include <flowmesh/production_engine.h>
+#include <kernel/chainparams.h>
 #include <modern/asset_output.h>
+#include <modern/asset_validation.h>
 #include <modern/chain_domain.h>
+#include <modern/fm2_regtest_vault.h>
+#include <node/flowmesh_checkpoint_index.h>
 #include <node/flowmesh_vault_index.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -224,6 +229,91 @@ BOOST_AUTO_TEST_CASE(a2_preparation_requires_the_complete_schedule)
     params.flowmesh_activation_height = A3 - 1;
     BOOST_CHECK(!index.VerifyBlock(block, A2, Filled(0x13), params, delta,
                                    error));
+}
+
+BOOST_AUTO_TEST_CASE(fm2_regtest_vault_is_a2_gated_and_separate_from_v1)
+{
+    BOOST_CHECK(CChainParams::RegTest({})->GetConsensus().fm2_regtest_vault);
+    BOOST_CHECK(!CChainParams::Main()->GetConsensus().fm2_regtest_vault);
+    BOOST_CHECK(!CChainParams::TestNet()->GetConsensus().fm2_regtest_vault);
+    BOOST_CHECK(!CChainParams::TestNet4()->GetConsensus().fm2_regtest_vault);
+    BOOST_CHECK(!CChainParams::SigNet({})->GetConsensus().fm2_regtest_vault);
+
+    Consensus::Params params{Params()};
+    BOOST_CHECK(!modern::Fm2RegtestVaultId(params).has_value());
+    params.fm2_regtest_vault = true;
+    const auto id{modern::Fm2RegtestVaultId(params)};
+    BOOST_REQUIRE(id.has_value());
+    BOOST_CHECK(*id != Market(params).vault);
+    Consensus::Params other_domain{params};
+    other_domain.legacy_final_hash = Filled(0x19);
+    const auto other_id{modern::Fm2RegtestVaultId(other_domain)};
+    BOOST_REQUIRE(other_id.has_value());
+    BOOST_CHECK(*id != *other_id);
+    other_domain.legacy_final_hash.reset();
+    BOOST_CHECK(!modern::Fm2RegtestVaultId(other_domain).has_value());
+
+    const uint256 account{Filled(0x96)};
+    const uint16_t shard{modern::FlowMeshUserDepositShard(*id, account)};
+    const CTxOut output{VaultOutput(modern::NativeAsset(), 1234, *id,
+                                   modern::VAULT_KIND_USER_DEPOSIT, shard, account)};
+    BOOST_CHECK_EQUAL(output.nValue, 1234);
+    std::string error;
+    BOOST_CHECK(!modern::ViewAssetAwareOutput(output, A2 - 1, params, error).has_value());
+    BOOST_CHECK(!modern::RecognizeFm2RegtestDeposit(output, A2 - 1, params).has_value());
+    BOOST_CHECK(modern::ViewAssetAwareOutput(output, A2, params, error).has_value());
+    const auto deposit{modern::RecognizeFm2RegtestDeposit(output, A2, params)};
+    BOOST_REQUIRE(deposit.has_value());
+    BOOST_CHECK(deposit->account == account);
+    BOOST_CHECK_EQUAL(deposit->amount, 1234);
+
+    const auto tx{Tx({output})};
+    const CBlock block{Block({tx})};
+    node::FlowMeshVaultIndex index;
+    const auto delta{Verify(index, block, A2, Filled(0x91), params)};
+    BOOST_CHECK(delta.added.empty());
+    BOOST_CHECK(delta.markets_added.empty());
+    Connect(index, delta);
+    BOOST_CHECK(!index.Get(COutPoint{tx->GetHash(), 0}).has_value());
+
+    params.fm2_regtest_vault = false;
+    BOOST_CHECK(!modern::RecognizeFm2RegtestDeposit(output, A2, params).has_value());
+    node::FlowMeshVaultIndex disabled_index;
+    node::FlowMeshVaultBlockDelta disabled_delta;
+    BOOST_CHECK(!disabled_index.VerifyBlock(block, A2, Filled(0x91), params, disabled_delta, error));
+}
+
+BOOST_AUTO_TEST_CASE(fm2_regtest_vault_refuses_other_assets_change_and_v1_spends)
+{
+    Consensus::Params params{Params()};
+    params.fm2_regtest_vault = true;
+    const auto id{modern::Fm2RegtestVaultId(params)};
+    BOOST_REQUIRE(id.has_value());
+    const uint256 account{Filled(0x96)};
+    const uint16_t shard{modern::FlowMeshUserDepositShard(*id, account)};
+    const CTxOut output{VaultOutput(modern::NativeAsset(), 1234, *id,
+                                   modern::VAULT_KIND_USER_DEPOSIT, shard, account)};
+    const CTxOut colored{VaultOutput(Filled(0x12), 1234, *id,
+                                    modern::VAULT_KIND_USER_DEPOSIT, shard, account)};
+    const CTxOut change{VaultOutput(modern::NativeAsset(), 1234, *id,
+                                   modern::VAULT_KIND_POOL_CHANGE, shard)};
+    std::string error;
+    for (const CTxOut& other : {colored, change}) {
+        BOOST_CHECK(!modern::RecognizeFm2RegtestDeposit(other, A2, params).has_value());
+        BOOST_CHECK(!modern::ViewAssetAwareOutput(other, A2, params, error).has_value());
+    }
+    CTxOut incorrect_carrier{output};
+    --incorrect_carrier.nValue;
+    BOOST_CHECK(!modern::RecognizeFm2RegtestDeposit(incorrect_carrier, A2, params).has_value());
+
+    const auto deposit_tx{Tx({output})};
+    const auto spend{Tx({CTxOut{1200, CScript() << OP_TRUE}}, {COutPoint{deposit_tx->GetHash(), 0}})};
+    const std::vector<Coin> prev_coins{Coin{output, A2, /*fCoinBaseIn=*/false}};
+    node::FlowMeshVaultAuthorization authorization;
+    BOOST_CHECK(!node::CheckFlowMeshVaultTransaction(
+        *spend, prev_coins, 34, A3, params, node::FlowMeshCheckpointIndex{}, authorization, error));
+    BOOST_CHECK_EQUAL(error, "FlowMesh V2 regtest vault has no spend rules");
+    BOOST_CHECK(authorization.authorized_inputs.empty());
 }
 
 BOOST_AUTO_TEST_CASE(strict_block_order_and_same_block_children)

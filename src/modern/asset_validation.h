@@ -13,6 +13,7 @@
 #include <modern/asset_output.h>
 #include <modern/bridge_asset.h>
 #include <modern/chain_domain.h>
+#include <modern/fm2_regtest_vault.h>
 #include <modern/fn.h>
 #include <modern/fn_pod.h>
 #include <primitives/transaction.h>
@@ -108,6 +109,10 @@ inline std::optional<ModernOutput> ViewAssetAwareOutput(const CTxOut& out,
         // at A3. Spending them still requires an A3 type-9 proof.
         if (!Consensus::FlowMeshVaultPreparationRulesActive(height, params)) {
             error = "DEX vault output is not active";
+            return std::nullopt;
+        }
+        if (IsFm2RegtestVault(*parsed, params) && !RecognizeFm2RegtestDeposit(*parsed, height, params)) {
+            error = "FlowMesh V2 regtest vault only accepts native B3 user deposits";
             return std::nullopt;
         }
         break;

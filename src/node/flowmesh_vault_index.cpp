@@ -10,6 +10,7 @@
 #include <modern/asset_output.h>
 #include <modern/asset_validation.h>
 #include <modern/chain_domain.h>
+#include <modern/fm2_regtest_vault.h>
 #include <node/blockstorage.h>
 #include <node/flowmesh_checkpoint_index.h>
 #include <node/fn_seat_index.h>
@@ -128,8 +129,11 @@ bool FlowMeshVaultIndex::VerifyBlock(
                         std::to_string(output_index) + ": " + parse_error;
                 return false;
             }
+            // The separate V2 fixture vault can neither establish a V1 market
+            // nor provide collateral to one.
             if (parsed->policy_type !=
-                static_cast<uint16_t>(modern::PolicyType::DEX_VAULT)) {
+                    static_cast<uint16_t>(modern::PolicyType::DEX_VAULT) ||
+                modern::IsFm2RegtestVault(*parsed, params)) {
                 continue;
             }
             const auto vault_params{modern::ParseVaultParams(

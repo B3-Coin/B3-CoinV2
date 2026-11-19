@@ -30,6 +30,7 @@
 #include <interfaces/mining.h>
 #include <kernel/coinstats.h>
 #include <logging/timer.h>
+#include <modern/asset_output.h>
 #include <modern/asset_validation.h>
 #include <modern/bridge_asset.h>
 #include <modern/bridge_binding.h>
@@ -37,6 +38,7 @@
 #include <modern/bridge_v2.h>
 #include <modern/chain_domain.h>
 #include <modern/finality_certificate.h>
+#include <modern/fm2_regtest_vault.h>
 #include <modern/fn_pod.h>
 #include <modern/pos_v1.h>
 #include <modern/withdrawal_tree.h>
@@ -7618,6 +7620,180 @@ static RPCHelpMan submitfinalitylineagevote()
     };
 }
 
+static uint256 RequireFm2RegtestVault(const ChainstateManager& chainman)
+{
+    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
+        if (const auto vault{modern::Fm2RegtestVaultId(chainman.GetConsensus())}) return *vault;
+    }
+    throw JSONRPCError(RPC_MISC_ERROR, "The FlowMesh V2 vault is available only on regtest with the dedicated vault rule enabled");
+}
+
+static UniValue Fm2RegtestAnchorJson(int height, const uint256& hash)
+{
+    UniValue out{UniValue::VOBJ};
+    out.pushKV("height", height);
+    out.pushKV("hash", hash.GetHex());
+    return out;
+}
+
+static std::vector<RPCResult> Fm2RegtestAnchorDoc()
+{
+    return {
+        {RPCResult::Type::NUM, "height", "Block height"},
+        {RPCResult::Type::STR_HEX, "hash", "Block hash"},
+    };
+}
+
+static RPCHelpMan getfm2regtestchain()
+{
+    constexpr int MAX_BLOCKS{8};
+    const std::vector<RPCResult> deposit_fields{
+        {RPCResult::Type::STR_HEX, "txid", "Deposit transaction ID"},
+        {RPCResult::Type::NUM, "vout", "Deposit output index"},
+        {RPCResult::Type::STR_HEX, "account", "FlowMesh V2 account ID"},
+        {RPCResult::Type::NUM, "amount", "Deposit amount in native B3 atoms"},
+    };
+    const std::vector<RPCResult> block_fields{
+        {RPCResult::Type::NUM, "height", "Block height"},
+        {RPCResult::Type::STR_HEX, "hash", "Block hash"},
+        {RPCResult::Type::STR_HEX, "parent", "Parent block hash"},
+        {RPCResult::Type::ARR, "deposits", "Native B3 deposits in transaction and output order",
+         {{RPCResult::Type::OBJ, "", "", deposit_fields}}},
+    };
+    return RPCHelpMan{
+        "getfm2regtestchain",
+        "Read a contiguous active-chain range and its native B3 FlowMesh V2 vault deposits.\n"
+        "Returns only blocks covered by the persisted finality pin and the requested depth.\n"
+        "Available only on regtest with the dedicated vault rule enabled.\n",
+        {
+            {"after_height", RPCArg::Type::NUM, RPCArg::Optional::NO, "Height of the last block already read, or 0 for genesis"},
+            {"after_hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of that active-chain block"},
+            {"depth", RPCArg::Type::NUM, RPCArg::Optional::NO, "Minimum distance in blocks below the active tip, at least 0"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{MAX_BLOCKS}, "Maximum blocks to return (1 to 8)"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+                  {
+                      {RPCResult::Type::STR_HEX, "vault_id", "The dedicated FlowMesh V2 regtest vault"},
+                      {RPCResult::Type::OBJ, "tip", "Active chain tip", Fm2RegtestAnchorDoc()},
+                      {RPCResult::Type::OBJ, "pin", "Persisted active finality pin, or null if absent", Fm2RegtestAnchorDoc(),
+                       /*skip_type_check=*/true},
+                      {RPCResult::Type::ARR, "blocks", "Eligible blocks strictly after the supplied anchor, in height order",
+                       {{RPCResult::Type::OBJ, "", "", block_fields}}},
+                  }},
+        RPCExamples{HelpExampleCli("getfm2regtestchain", "0 \"<genesis-hash>\" 0")},
+        [](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            const uint256 vault{RequireFm2RegtestVault(chainman)};
+            const int after_height{request.params[0].getInt<int>()};
+            const uint256 after_hash{ParseHashV(request.params[1], "after_hash")};
+            const int depth{request.params[2].getInt<int>()};
+            const int limit{self.Arg<int>("limit")};
+            if (after_height < 0 || depth < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "after_height and depth must be nonnegative");
+            if (limit < 1 || limit > MAX_BLOCKS) throw JSONRPCError(RPC_INVALID_PARAMETER, "limit must be between 1 and 8");
+
+            // The anchor, persisted pin, and output order must come from the same active chain.
+            // Keep that snapshot stable across the bounded block reads on this regtest-only path.
+            LOCK(cs_main);
+            const CChain& chain{chainman.ActiveChain()};
+            const CBlockIndex* tip{chain.Tip()};
+            if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "Active chain is unavailable");
+            const CBlockIndex* after{chain[after_height]};
+            if (!after || after->GetBlockHash() != after_hash) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "after_height and after_hash do not identify an active-chain block");
+            }
+
+            const auto pin{chainman.m_blockman.FinalityAnchor()};
+            int eligible_height{0};
+            UniValue pin_json;
+            if (pin) {
+                const CBlockIndex* pin_index{chain[pin->first]};
+                if (!pin_index || pin_index->GetBlockHash() != pin->second) {
+                    throw JSONRPCError(RPC_MISC_ERROR, "Persisted finality pin is not on the active chain");
+                }
+                eligible_height = std::min(pin->first, tip->nHeight - depth);
+                pin_json = Fm2RegtestAnchorJson(pin->first, pin->second);
+            }
+            if (after_height != 0 && (!pin || after_height > pin->first)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "The supplied anchor is above the persisted finality pin");
+            }
+
+            const Consensus::Params& consensus{chainman.GetConsensus()};
+            const int count{std::min(limit, std::max(0, eligible_height - after_height))};
+            UniValue blocks{UniValue::VARR};
+            for (int i{0}; i < count; ++i) {
+                const CBlockIndex& index{*chain[after_height + i + 1]};
+                UniValue entry{Fm2RegtestAnchorJson(index.nHeight, index.GetBlockHash())};
+                entry.pushKV("parent", index.pprev->GetBlockHash().GetHex());
+                UniValue deposits{UniValue::VARR};
+                if (Consensus::FlowMeshVaultPreparationRulesActive(index.nHeight, consensus)) {
+                    const CBlock block{GetBlockChecked(chainman.m_blockman, index)};
+                    for (const CTransactionRef& tx : block.vtx) {
+                        for (size_t vout{0}; vout < tx->vout.size(); ++vout) {
+                            const auto deposit{modern::RecognizeFm2RegtestDeposit(tx->vout[vout], index.nHeight, consensus)};
+                            if (!deposit) continue;
+                            UniValue out{UniValue::VOBJ};
+                            out.pushKV("txid", tx->GetHash().GetHex());
+                            out.pushKV("vout", static_cast<uint64_t>(vout));
+                            out.pushKV("account", deposit->account.GetHex());
+                            out.pushKV("amount", deposit->amount);
+                            deposits.push_back(std::move(out));
+                        }
+                    }
+                }
+                entry.pushKV("deposits", std::move(deposits));
+                blocks.push_back(std::move(entry));
+            }
+
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("vault_id", vault.GetHex());
+            result.pushKV("tip", Fm2RegtestAnchorJson(tip->nHeight, tip->GetBlockHash()));
+            result.pushKV("pin", std::move(pin_json));
+            result.pushKV("blocks", std::move(blocks));
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan getfm2regtestvault()
+{
+    return RPCHelpMan{
+        "getfm2regtestvault",
+        "Show the dedicated FlowMesh V2 regtest vault and chain genesis. With both input arguments,\n"
+        "also return a keyless native B3 deposit script. Available only on regtest with the dedicated vault rule enabled.\n",
+        {
+            {"account", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "FlowMesh V2 account ID"},
+            {"amount", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Positive native B3 amount in atoms"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+                  {
+                      {RPCResult::Type::STR_HEX, "vault_id", "The dedicated FlowMesh V2 regtest vault"},
+                      {RPCResult::Type::OBJ, "base", "Chain genesis", Fm2RegtestAnchorDoc()},
+                      {RPCResult::Type::STR_HEX, "script_pub_key", /*optional=*/true, "Deposit script, when both arguments are provided"},
+                  }},
+        RPCExamples{HelpExampleCli("getfm2regtestvault", "") + HelpExampleCli("getfm2regtestvault", "\"<account-id>\" 1000000")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            const uint256 vault{RequireFm2RegtestVault(chainman)};
+            if (request.params[0].isNull() != request.params[1].isNull()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Provide account and amount together");
+            }
+
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("vault_id", vault.GetHex());
+            result.pushKV("base", Fm2RegtestAnchorJson(0, chainman.GetConsensus().hashGenesisBlock));
+            if (!request.params[0].isNull()) {
+                const uint256 account{ParseHashV(request.params[0], "account")};
+                const CAmount amount{request.params[1].getInt<CAmount>()};
+                const auto output{modern::MakeDexVaultOutput(modern::NativeAsset(), amount, vault, modern::VAULT_KIND_USER_DEPOSIT,
+                                                             modern::FlowMeshUserDepositShard(vault, account), account)};
+                if (!output) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid account or amount for a native B3 deposit");
+                result.pushKV("script_pub_key", HexStr(output->scriptPubKey));
+            }
+            return result;
+        },
+    };
+}
+
 void RegisterBlockchainRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
@@ -7646,6 +7822,8 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &loadtxoutset},
         {"blockchain", &getchainstates},
         {"blockchain", &getfinalitystatus},
+        {"blockchain", &getfm2regtestchain},
+        {"blockchain", &getfm2regtestvault},
         {"blockchain", &getfinalityset},
         {"blockchain", &getassetstate},
         {"blockchain", &getbridgeinfo},

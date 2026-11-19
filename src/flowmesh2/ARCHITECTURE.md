@@ -1935,16 +1935,16 @@ each, each with a failing test first and an evidence bundle.
 |---|---|---|---|---|
 | 1 | M7-ADP-01 | `B3dFinalizedAdapter` real: a `ChainAdapter` fed by b3d through `OnConnected`/`OnDisconnected`/`OnFinalized`, facts usable once finalized and 30 deep (TRD-4), the PLAN-11 epoch rules over the exposed anchor, `ProveAnchor` and `CheckAnchorProof` (`core/anchor_proof.h`); eleven `b3d_adapter_tests` cases; the M7-ADP-01 stub, its tag and its `stub_inventory` case removed (TODO.md rule 3). An adversarial review before the commit found that the first cut lost the rewind on a deeper reorg (O-107 (2)); fixed in the same commit, failing test first | O-107 | `M7/M7-ADP-01/20261117-newmac-01/` |
 | 2 | Finalized adapter demo feeder | `fm2d` derives parents from the prior tip and connects and pins each block in the synthetic dev log through `B3dFinalizedAdapter`. Default depth zero keeps existing demo files usable. The four-seat CTest runs at depth one: it certifies heartbeats without crediting the shallow deposit, advances the dev chain, trades with the credited balances and checks that the restarted seat catches up under the expected chain anchor. | Synthetic finality and fixed genesis seats for this demo. | `M7/M7-ADP-01/stage3-dev-feeder/` |
+| 3 | Native regtest VaultV2 deposit slice | The B3 node accepts explicit native B3 user deposits into a separate regtest vault after A2. `fm2d` pulls contiguous blocks through cookie-authenticated loopback RPC. B3 limits the feed to active blocks under its persisted finality pin and the configured depth. A seat checks the anchor and facts against its local feed before applying a peer's decision. | Owner-approved dedicated regtest vault, locked test coins, fixed genesis seats, depth 30 by default. | `MB1/MB1-B3D-01/20261119-native-vault/` and `MB1/MB1-B3D-01/20261119-native-vault-e2e/` |
 
-### 18.1 Open after step 2
+### 18.1 Open after step 3
 
-- The b3d side of the link (MB1-ADP-07): which validation hook calls
+- The synchronous b3d authority link (MB1-ADP-07): which validation hook calls
   `OnConnected`/`OnDisconnected` (ConnectTip/DisconnectTip) and which
   finality event calls `OnFinalized`; the owner gates it.
-- Real deposits need an activated VaultV2 identity and deposit eligibility
-  rule. B3's V1 market vault and account derivation do not identify V2 deposits.
-  The link must handle an orphaned certified anchor and changes of authority
-  before multi-seat agreement consumes live chain updates.
+- B3 reindex, replay and additional reorg coverage remain on the CONS-13
+  checklist. Settlement checkpoints and withdrawals are separately gated.
+  The regtest feed stops on a pin or ancestry conflict.
 - `ChainBlock::seats` goes, or becomes derived, when M7-SEAT-01 defines the
   `SeatChangeFact`; `verify::AnchorProof` is replaced by the core type in
   M7-ADP-02.

@@ -289,6 +289,8 @@ struct Params {
      * service fail closed.
      */
     std::optional<int> flowmesh_activation_height;
+    //! Enable the separate, deposit-only FlowMesh V2 vault on B3 regtest at A2.
+    bool fm2_regtest_vault{false};
     /**
      * First height at which bridge-backed asset burns may create Ethereum
      * withdrawal leaves. This is deliberately independent from the inbound

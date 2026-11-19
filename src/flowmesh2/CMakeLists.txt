@@ -197,6 +197,7 @@ if(BUILD_FLOWMESH2)
   # build whenever BUILD_TESTS is on, so they are not new dependencies).
   add_library(fm2_netio STATIC
     netio/api_json.cpp
+    netio/b3_regtest_feed.cpp
     netio/bip324_session.cpp
     netio/genesis_doc.cpp
     netio/https_sse_api.cpp

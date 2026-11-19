@@ -145,6 +145,7 @@ BASE_SCRIPTS = [
     'feature_b3_finality_soak.py',
     'feature_b3_finality_mempool.py',
     'feature_flowmesh_release.py',
+    'feature_flowmesh2_native_regtest.py',
     'feature_flowmesh_network_policy.py',
     'feature_flowmesh_connect_rpc.py',
     'feature_flowmesh_client_connect.py',

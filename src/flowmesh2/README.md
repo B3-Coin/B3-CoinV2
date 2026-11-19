@@ -235,3 +235,46 @@ R14 itself had 505 cases and four negative controls. The file journal tests writ
 Sanitizer builds and their canaries are described in ARCHITECTURE.md §13.2. Open gates (workspace lock reconciliation, decision
 D3) are listed in ARCHITECTURE.md §0. All outline values are provisional and
 REGTEST-only.
+
+## Native B3 deposits on regtest (Stage 3)
+
+Use a disposable B3 modern regtest chain with the A2 vault rules active and
+B3 finality producing durable pins. Use one FlowMesh cluster per disposable
+chain. The deposit vault ID is distinct from the V1 market vaults and is
+derived from B3's modern chain domain.
+
+Get `base.hash` and `vault_id` from `b3coin-cli -regtest getfm2regtestvault`
+on the configured B3 node. Use fresh seat data directories, and give every
+seat the same depth. Each seat connects to its local B3 node over loopback
+using that node's RPC cookie.
+
+```sh
+build-rebirth/bin/fm2-keygen --out /tmp/fm2-native --seats 4 \
+  --b3-genesis "$B3_GENESIS" --b3-vault "$B3_VAULT"
+for i in 0 1 2 3; do
+  build-rebirth/bin/fm2d --datadir /tmp/fm2-native/data$i --genesis /tmp/fm2-native/genesis.json \
+    --seat "$i" --keys "/tmp/fm2-native/seat$i" \
+    --b3-rpc-port "$B3_RPC_PORT" --b3-cookie "$B3_COOKIE" --log file &
+done
+```
+
+Call `getfm2regtestvault <account-id> <amount-in-atoms>` to generate the
+script for an explicit FlowMesh account. Put that script and the same
+amount in a native B3 transaction output, then fund, sign and broadcast
+the transaction. Every seat waits until the output's block is both under
+B3's persisted finality pin and at least 30 blocks behind the B3 tip.
+`--b3-depth` overrides the default for local testing. The outpoint records
+the deposit once. The keyless vault holds test coins and this slice provides
+no withdrawal path.
+
+With a wallet-enabled native B3 build and the FlowMesh binaries above,
+run the full deposit and restart exercise from the repository root.
+
+```sh
+cmake -S . -B build-fm2-native-stage3 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBUILD_DAEMON=ON -DBUILD_CLI=ON -DBUILD_TESTS=ON -DENABLE_WALLET=ON \
+  -DBUILD_GUI=OFF -DENABLE_IPC=OFF
+cmake --build build-fm2-native-stage3 --target b3coind b3coin-cli --parallel 4
+python3 -B test/functional/feature_flowmesh2_native_regtest.py \
+  --configfile build-fm2-native-stage3/test/config.ini --fm2bindir build-rebirth/bin
+```

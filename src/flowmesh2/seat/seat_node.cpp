@@ -99,6 +99,11 @@ Result<void> SeatNode::BuildComponents(bool restart)
         if (const Result<void> restored{m_owner->Restore(m_genesis, *records)}; !restored.has_value()) return restored.error();
     }
     const std::shared_ptr<const state::HeadView> head{m_owner->Head()};
+    if (m_config.require_local_chain) {
+        if (const Result<void> anchor{m_chain->VerifyAnchor(head->Header().anchor, m_genesis.Header().anchor)}; !anchor.has_value()) {
+            return anchor.error();
+        }
+    }
 
     // Reads, the pool, the budget, admission, the lanes and the API.
     const read::ReadLimits limits{8, read::CertifiedEnvelope::MAX_ENCODED_BYTES, 8, m_config.profile.max_delay_slots};
@@ -131,7 +136,9 @@ Result<void> SeatNode::BuildComponents(bool restart)
     if (restart) {
         if (const Result<void> tail{ApplyUnappliedTail()}; !tail.has_value()) {
             Hooks().Record("restart.tail", std::string{ToString(tail.error().code)} + "," + std::string{tail.error().detail});
-            if (tail.error().code == ErrorCode::STORAGE_FATAL || tail.error().code == ErrorCode::INVARIANT) return tail.error();
+            if (m_config.require_local_chain || tail.error().code == ErrorCode::STORAGE_FATAL || tail.error().code == ErrorCode::INVARIANT) {
+                return tail.error();
+            }
         }
     }
 
@@ -263,6 +270,16 @@ Result<std::pair<state::Candidate, std::vector<ActionId>>> SeatNode::Prepare(con
     return Ok(std::pair{std::move(candidate).value(), taken->ids});
 }
 
+Result<void> SeatNode::CheckDecisionChain(const state::HeadView& head, const storage::DecisionRecord& record)
+{
+    if (!m_config.require_local_chain) return Ok();
+    const SlotHeaderV2& header{record.header};
+    if (header.facts_from != head.Header().facts_to) return Error{ErrorCode::STALE_PARENT, SEAT_SYNC_PARENT};
+    if (const Result<void> anchor{m_chain->VerifyAnchor(header.anchor, head.Header().anchor)}; !anchor.has_value()) return anchor.error();
+    if (const Result<void> authority{m_chain->CheckAuthority(header.Authority())}; !authority.has_value()) return authority.error();
+    return chain::CheckSlotFacts(*m_chain, header.facts_from, header.facts_to, record.body.facts, "decision facts differ from the local chain");
+}
+
 Result<void> SeatNode::ApplyUnappliedTail()
 {
     for (;;) {
@@ -273,6 +290,7 @@ Result<void> SeatNode::ApplyUnappliedTail()
         Result<storage::DecisionRecord> record{storage::DecisionRecord::Decode(*bytes, m_config.profile)};
         if (!record.has_value()) return FenceOn(record.error());
         if (record->header.parent_hash != head->HeaderHash()) return FenceOn(Error{ErrorCode::STALE_PARENT, SEAT_SYNC_PARENT});
+        if (const Result<void> chain_ok{CheckDecisionChain(*head, *record)}; !chain_ok.has_value()) return chain_ok.error();
         Result<state::Candidate> candidate{m_owner->Reexecute(record->header, record->body)};
         if (!candidate.has_value()) return FenceOn(candidate.error());
         // The decision token: the DECISION record is durable already, and AppendDecision names it again (idempotent).
@@ -594,6 +612,7 @@ Result<void> SeatNode::ApplyFetched(const storage::DecisionRecord& record)
         !cert.has_value()) {
         return cert.error();
     }
+    if (const Result<void> chain_ok{CheckDecisionChain(*head, record)}; !chain_ok.has_value()) return chain_ok.error();
     // Execute, then make the decision durable, then steps 6 to 9 like any follower.
     Result<state::Candidate> candidate{m_owner->Reexecute(record.header, record.body)};
     if (!candidate.has_value()) return FenceOn(candidate.error());

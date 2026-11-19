@@ -75,6 +75,7 @@ std::string GenesisDoc::Json() const
     start.pushKV("height", UniValue{static_cast<uint64_t>(facts_start.height)});
     start.pushKV("index", UniValue{static_cast<uint64_t>(facts_start.index)});
     out.pushKV("facts_start", start);
+    if (b3_regtest_vault) out.pushKV("b3_regtest_vault", UniValue{b3_regtest_vault->GetHex()});
     UniValue seats_v{UniValue::VARR};
     for (const GenesisSeat& seat : seats) {
         UniValue s{UniValue::VOBJ};
@@ -143,6 +144,12 @@ Result<GenesisDoc> GenesisDoc::Parse(std::string_view json)
         return Decode(GENESIS_JSON);
     }
     doc.facts_start = FactCursor{static_cast<uint32_t>(start_height), static_cast<uint32_t>(start_index)};
+    if (root.exists("b3_regtest_vault")) {
+        uint256 vault;
+        if (!HashInto(root["b3_regtest_vault"], vault) || vault.IsNull() || doc.base.hash.IsNull() || doc.base.height != 0 ||
+            doc.facts_start != FactCursor{1, 0}) return Decode(GENESIS_JSON);
+        doc.b3_regtest_vault = vault;
+    }
     const UniValue& seats_v{root["seats"]};
     if (!seats_v.isArray() || seats_v.empty()) return Decode(GENESIS_SEATS);
     for (size_t i{0}; i < seats_v.size(); ++i) {

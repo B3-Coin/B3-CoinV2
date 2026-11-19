@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -197,6 +198,10 @@ public:
 protected:
     ChainAdapter() = default;
 };
+
+//! Require the exact local facts of the certified cursor range, in order.
+Result<void> CheckSlotFacts(ChainAdapter& adapter, const FactCursor& from, const FactCursor& to,
+                            std::span<const std::vector<unsigned char>> originals, std::string_view mismatch);
 
 } // namespace flowmesh2::chain
 

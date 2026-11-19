@@ -50,7 +50,8 @@ using namespace flowmesh2;
 int Usage(std::string_view problem)
 {
     std::cerr << "fm2-keygen: " << problem << "\n"
-              << "usage: fm2-keygen --out <dir> [--seats <k>] [--address <ip>] [--mesh-port-base <port>] [--api-port-base <port>]\n";
+              << "usage: fm2-keygen --out <dir> [--seats <k>] [--address <ip>] [--mesh-port-base <port>] [--api-port-base <port>]\n"
+              << "                  [--b3-genesis <hash> --b3-vault <id>]\n";
     return 2;
 }
 
@@ -97,6 +98,8 @@ int main(int argc, char** argv)
     std::string address{"127.0.0.1"};
     uint64_t mesh_port_base{15'649};
     uint64_t api_port_base{18'800};
+    std::optional<uint256> b3_genesis;
+    std::optional<uint256> b3_vault;
     constexpr uint64_t MAX_PORT{65'535};
     for (int i{1}; i < argc; ++i) {
         const std::string_view arg{argv[i]};
@@ -111,6 +114,10 @@ int main(int argc, char** argv)
             seats = *k;
         } else if (arg == "--address") {
             address = value;
+        } else if (arg == "--b3-genesis" || arg == "--b3-vault") {
+            const auto hash{uint256::FromHex(value)};
+            if (!hash || hash->IsNull()) return Usage("expected a nonzero hash for " + std::string{arg});
+            (arg == "--b3-genesis" ? b3_genesis : b3_vault) = *hash;
         } else if (arg == "--mesh-port-base") {
             const std::optional<uint64_t> p{ParseU64(value)};
             if (!p || *p == 0 || *p > MAX_PORT) return Usage("bad mesh port base");
@@ -124,6 +131,7 @@ int main(int argc, char** argv)
         }
     }
     if (out_dir.empty()) return Usage("--out is required");
+    if (b3_genesis.has_value() != b3_vault.has_value()) return Usage("--b3-genesis and --b3-vault must be supplied together");
     if (seats - 1 > MAX_PORT - mesh_port_base) return Usage("mesh port range exceeds 65535");
     if (seats - 1 > MAX_PORT - api_port_base) return Usage("api port range exceeds 65535");
     if (mesh_port_base < api_port_base + seats && api_port_base < mesh_port_base + seats) {
@@ -141,6 +149,11 @@ int main(int argc, char** argv)
     // own network, so a client key's signed actions and a seat's handshakes are valid on no other (review 2026-11-16, 10).
     doc.base = Anchor{129, Label("fm2/devchain/block/129")};
     doc.facts_start = FactCursor{130, 0};
+    if (b3_genesis) {
+        doc.base = Anchor{0, *b3_genesis};
+        doc.facts_start = FactCursor{1, 0};
+        doc.b3_regtest_vault = b3_vault;
+    }
     doc.assets.emplace("B3", AssetId::Native());
     for (const char* name : {"rUSD", "TOK"}) {
         const std::string text{name};
@@ -191,7 +204,11 @@ int main(int argc, char** argv)
         return 1;
     }
     const std::string cluster{seat_set->Root().GetHex()};
-    doc.network.modern_chain_domain = Label("fm2/regtest/domain/" + cluster);
+    if (b3_vault) {
+        doc.network.modern_chain_domain = Label("fm2/regtest/b3/domain/" + cluster + b3_genesis->GetHex() + b3_vault->GetHex());
+    } else {
+        doc.network.modern_chain_domain = Label("fm2/regtest/domain/" + cluster);
+    }
     const uint256 mesh_label{Label("fm2/regtest/mesh-magic/" + cluster)};
     std::copy(mesh_label.begin(), mesh_label.begin() + 4, doc.mesh_magic.begin());
     const uint256 domain{doc.Domain()};

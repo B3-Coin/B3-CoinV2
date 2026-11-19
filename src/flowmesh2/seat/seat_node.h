@@ -197,6 +197,7 @@ struct SeatNodeConfig {
     net::StreamHubLimits streams;      //!< the stream hub's limits
     uint64_t sync_backoff_ms{250};     //!< catch-up (O-101): the first retry period of a request nobody answered
     uint64_t sync_backoff_max_ms{2'000}; //!< the retry period doubles up to this
+    bool require_local_chain{false};   //!< Native B3 mode checks recovered anchors and fetched decisions against the local feed.
 };
 
 //! What the caller owns and the node borrows; every pointer but `mesh`, `sign_observer`, `hooks` and `agreement` is required.
@@ -329,6 +330,7 @@ private:
     //! A restart's decided-but-unapplied DECISIONs after the committed head, re-executed and applied in order
     //! (check 3 under the current authority, B-APPLIED, publication); a refusal fences and keeps the head (O-89).
     Result<void> ApplyUnappliedTail();
+    Result<void> CheckDecisionChain(const state::HeadView& head, const storage::DecisionRecord& record);
     //! Fence admission (once; the hooks see node.fence with the code).
     void Fence(const Error& error);
     /** Before the head moves: fence after `error` if it is STORAGE_FATAL,
