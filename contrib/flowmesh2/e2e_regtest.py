@@ -125,9 +125,14 @@ class Cluster:
             if os.path.exists(ready):
                 with open(ready) as f:
                     info = json.load(f)
-                self.fingerprints[str(i)] = info["fingerprint"]
-                with open(self.pins, "w") as f:
-                    json.dump(self.fingerprints, f)
+                seat = str(i)
+                if seat in self.fingerprints:
+                    if self.fingerprints[seat] != info["fingerprint"]:
+                        raise RuntimeError(f"seat {i}'s TLS pin changed on restart")
+                else:
+                    self.fingerprints[seat] = info["fingerprint"]
+                    with open(self.pins, "w") as f:
+                        json.dump(self.fingerprints, f)
                 return info
             if self.procs[i].poll() is not None:
                 raise RuntimeError(f"seat {i} exited early with {self.procs[i].returncode}; see seat{i}.out")
@@ -341,6 +346,10 @@ def main():
         if balance_of(cluster.state(3, alice), b3) != 5_000_000:
             raise RuntimeError("seat 3 does not show alice's filled lots")
         steps.append("seat 3 shows both deposits and the trade")
+        event = cluster.cli("alice", ["stream", "--channel", "slots", "--count", "1", "--limit-ms", "10000", "--seat", "3"])
+        if not event.get("verified"):
+            raise RuntimeError(f"stream from restarted seat: {event}")
+        steps.append("a slot from restarted seat 3 verified using its original TLS pin")
         # Every seat agrees on alice's balances and bob's.
         for i in range(cluster.k):
             if balance_of(cluster.state(i, bob), b3) != 10_000_000_000 - 5_000_000 or balance_of(cluster.state(i, alice), b3) != 5_000_000:

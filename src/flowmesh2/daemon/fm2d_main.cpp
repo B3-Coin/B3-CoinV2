@@ -347,6 +347,8 @@ int main(int argc, char** argv)
         {
             std::ofstream out{fs::PathToString(ready_tmp)};
             out << ready.write() << "\n";
+            out.close();
+            if (!out) return Fail("ready file", Error{ErrorCode::STORAGE_FATAL, "could not write fm2d.ready.tmp"});
         }
         std::error_code rename_ec;
         fs::rename(ready_tmp, ready_path, rename_ec);
@@ -371,7 +373,9 @@ int main(int argc, char** argv)
         if (now - last_chain_poll_ms >= 50) {
             last_chain_poll_ms = now;
             if (const Result<size_t> fed{feed_chain()}; !fed.has_value()) {
-                LogError("fm2d dev chain: %s %s", std::string{ToString(fed.error().code)}, std::string{fed.error().detail});
+                // The tail has already consumed the fetched batch. Stop before another slot can use a partial feed.
+                exit_code = Fail("dev chain", fed.error());
+                break;
             } else if (*fed > 0) {
                 (*node)->OnLocalWork();
             }

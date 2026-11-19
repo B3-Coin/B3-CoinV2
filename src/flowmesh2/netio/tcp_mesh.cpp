@@ -671,14 +671,14 @@ void TcpSeatMesh::Impl::PumpOutboxes()
 void TcpSeatMesh::Impl::Close(Conn& conn, std::string why)
 {
     if (conn.closed) return;
-    conn.closed = true;
-    conn.why = std::move(why);
     if (conn.state == ConnState::OPEN && conn.peer.has_value()) {
         LOCK(mutex);
         for (TcpPeerStatus& status : peer_status) {
             if (status.seat == *conn.peer && OpenConn(*conn.peer, conn.lane) == &conn) status.open[LaneIndex(conn.lane)] = false;
         }
     }
+    conn.closed = true;
+    conn.why = std::move(why);
     if (conn.initiator && conn.peer.has_value()) {
         if (Dial* dial{DialFor(*conn.peer, conn.lane)}) dial->active = false;
     }

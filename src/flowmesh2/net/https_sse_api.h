@@ -59,10 +59,10 @@
  * minute, per /16 (IPv4) or /48 (IPv6) netgroup, plus a global connection cap,
  * a subscription cap, body and header caps, a request timeout and GET/POST
  * only. Certificate: cert_file and key_file (PEM), or, on REGTEST with
- * dev_self_signed, a P-256 self-signed certificate written to
+ * dev_self_signed, a P-256 self-signed certificate stored and reused in
  * self_signed_dir (api.crt, api.key 0600, api.fingerprint = the SHA-256 of
  * the SubjectPublicKeyInfo, hex) and logged nowhere else. Clients pin that
- * fingerprint.
+ * fingerprint. If only one file exists or the pair fails to load, startup fails.
  *
  * Threading: the event loop owns every connection; Notify() (any thread,
  * the node after a Pump or a publication) wakes it so replies and events go
@@ -74,7 +74,7 @@ namespace flowmesh2::net {
 
 inline constexpr std::string_view HTTPS_BACKEND_MISSING{"the HTTPS API needs its backend"};               //!< (INVALID_INPUT)
 inline constexpr std::string_view HTTPS_ZERO_RTT{"0-RTT must stay off (plan 3.8)"};                       //!< (INVALID_INPUT)
-inline constexpr std::string_view HTTPS_CERTIFICATE{"no certificate: give cert_file and key_file, or dev_self_signed"}; //!< (INVALID_INPUT)
+inline constexpr std::string_view HTTPS_CERTIFICATE{"TLS requires a readable, matching certificate and key"}; //!< (INVALID_INPUT)
 inline constexpr std::string_view HTTPS_TLS{"the TLS context could not be set up"};                       //!< (STORAGE_FATAL)
 inline constexpr std::string_view HTTPS_BIND{"the HTTPS API could not bind its port"};                    //!< (STORAGE_FATAL)
 inline constexpr std::string_view HTTPS_SELF_SIGNED{"the self-signed certificate could not be written"};  //!< (STORAGE_FATAL)
@@ -88,7 +88,7 @@ struct HttpsSseConfig {
     bool zero_rtt{false};                      //!< must stay false (plan 3.8: 0-RTT off)
     std::string cert_file;                     //!< PEM chain
     std::string key_file;                      //!< PEM key
-    bool dev_self_signed{false};               //!< REGTEST: generate into self_signed_dir when the files are empty
+    bool dev_self_signed{false};               //!< REGTEST: use self_signed_dir if no explicit PEM paths were given
     std::string self_signed_dir;
     size_t max_connections_per_ip{10};         //!< PROVISIONAL
     size_t max_new_connections_per_minute{30}; //!< per IP, PROVISIONAL

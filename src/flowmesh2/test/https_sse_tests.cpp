@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -562,6 +563,28 @@ BOOST_AUTO_TEST_CASE(stop_right_after_create_returns)
         (*api)->Stop();
         BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(), 2'000);
     }
+}
+
+BOOST_AUTO_TEST_CASE(a_missing_dev_key_is_reported_without_replacing_the_certificate)
+{
+    Rig rig;
+    rig.api->Stop();
+    const fs::path key{rig.dir / fs::u8path("api.key")};
+    const fs::path certificate{rig.dir / fs::u8path("api.crt")};
+    const auto read_certificate{[&] {
+        std::ifstream file{fs::PathToString(certificate)};
+        return std::string{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    }};
+    const std::string before{read_certificate()};
+    BOOST_REQUIRE(!before.empty());
+    BOOST_REQUIRE(fs::remove(key));
+    HttpsSseConfig config;
+    config.profile = rig.node->Profile();
+    config.dev_self_signed = true;
+    config.self_signed_dir = fs::PathToString(rig.dir);
+    RequireRefusal(HttpsSseApi::Create(config, rig.node->Api()), ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE, "incomplete pair");
+    BOOST_CHECK(!fs::exists(key));
+    BOOST_CHECK_EQUAL(read_certificate(), before);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

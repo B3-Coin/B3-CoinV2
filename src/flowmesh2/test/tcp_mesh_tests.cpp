@@ -23,6 +23,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -314,9 +315,20 @@ BOOST_AUTO_TEST_CASE(two_seats_exchange_frames_on_every_lane_and_survive_a_drop)
         }
     }
     BOOST_CHECK(found);
+    b.Stop();
+    const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{5}};
+    bool still_open{true};
+    do {
+        const TcpMeshStatus after_stop{a.Status()};
+        for (const TcpPeerStatus& peer : after_stop.peers) {
+            if (peer.seat == 1) still_open = std::ranges::any_of(peer.open, [](bool open) { return open; });
+        }
+        if (!still_open) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    } while (std::chrono::steady_clock::now() < deadline);
+    BOOST_CHECK(!still_open);
     a.Stop();
     RequireRefusal(a.Send(1, Lane::BULK, bulk), ErrorCode::FENCED, TCP_MESH_CLOSED, "a stopped mesh");
-    b.Stop();
 }
 
 BOOST_AUTO_TEST_CASE(a_peer_with_another_transport_key_or_a_clone_is_refused)

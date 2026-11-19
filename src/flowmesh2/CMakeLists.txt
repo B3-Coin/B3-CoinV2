@@ -444,8 +444,15 @@ if(BUILD_FLOWMESH2)
   # `ctest -L flowmesh2` with no sanitizer report, test_flowmesh2 alone taking
   # 95 s under TSan on an Apple M-series against the 120 s limit (review of
   # 2026-11-16, item 11). The CI job's own 30-minute step stays the outer bound.
-  # Not a cache entry of its own: a cached default would survive a later -DSANITIZERS on the same build directory
-  # (review workflow of 2026-11-17 on 17.3 item 14). -DFM2_TEST_TIMEOUT_SCALE=<n> on the command line overrides it.
+  # Discard defaults cached by the previous implementation. A legacy explicit
+  # 1 or 6 is indistinguishable from its default; reapply it with
+  # -UFM2_TEST_TIMEOUT_SCALE -DFM2_TEST_TIMEOUT_SCALE=<n> on the first configure.
+  get_property(fm2_scale_help CACHE FM2_TEST_TIMEOUT_SCALE PROPERTY HELPSTRING)
+  if(fm2_scale_help STREQUAL "Multiplier of every flowmesh2 CTest TIMEOUT (1 for a plain build, 6 when SANITIZERS is set)"
+     AND "$CACHE{FM2_TEST_TIMEOUT_SCALE}" MATCHES "^[16]$")
+    unset(FM2_TEST_TIMEOUT_SCALE CACHE)
+  endif()
+  # Derive the default each time so it follows SANITIZERS on reconfigure.
   if(NOT DEFINED FM2_TEST_TIMEOUT_SCALE)
     if(SANITIZERS)
       set(FM2_TEST_TIMEOUT_SCALE 6)
@@ -490,6 +497,8 @@ if(BUILD_FLOWMESH2)
   )
   set_tests_properties(flowmesh2_inventory PROPERTIES LABELS "flowmesh2;isolated;outline;lint")
   fm2_test_timeout(flowmesh2_inventory 300)
+  # The inventory executes the same Boost cases using the same scratch paths.
+  set_tests_properties(flowmesh2_unit flowmesh2_inventory PROPERTIES RESOURCE_LOCK flowmesh2_boost_tmp)
 
   # Four fm2d on regtest (M5-NODE-01): keygen, the dev chain faucet, four seats
   # that heartbeat and agree, a deposit seen on every seat, a seat killed and

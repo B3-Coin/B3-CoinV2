@@ -264,6 +264,7 @@ Result<void> PbftAgreement::ResumeViewState(const state::HeadView& head)
     const storage::VoteKey key{m_domain, m_slot.epoch, m_slot.slot, m_slot.view, storage::VotePhase::VIEW_CHANGE};
     const std::optional<storage::SignedVoteRecord> signed_report{m_signer_log.SignedVote(key)};
     if (!signed_report.has_value()) {
+        if (Fenced()) return Ok(); // A durable halt also forbids signing during startup.
         // The crash came between the view entry and the report's signature (B-INTENT, Sign, B-VOTE): the report is
         // signed and sent now, as EnterChanging would have (an INTENT already written names the same digest, since
         // nothing durable changed in between, and the intent is idempotent). Without a report of its own the seat

@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -97,6 +98,21 @@ std::string SpkiFingerprint(EVP_PKEY* key)
     return netio::ToHex(std::span<const unsigned char>{digest, SHA256_DIGEST_LENGTH});
 }
 
+bool MissingFile(const std::string& path)
+{
+    struct stat info{};
+    return ::lstat(path.c_str(), &info) < 0 && errno == ENOENT;
+}
+
+FILE* CreatePem(const std::string& path, mode_t mode)
+{
+    const int fd{::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
+    if (fd < 0) return nullptr;
+    FILE* file{::fdopen(fd, "wb")};
+    if (file == nullptr) ::close(fd);
+    return file;
+}
+
 } // namespace
 
 struct HttpsSseApi::Impl {
@@ -148,7 +164,7 @@ struct HttpsSseApi::Impl {
     HttpsSseStatus status GUARDED_BY(mutex);
 
     Result<void> SetupTls() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
-    Result<void> MakeSelfSigned();
+    Result<void> MakeSelfSigned(const std::string& cert_path, const std::string& key_path);
     Result<void> Start() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void Run();
     static void OnRequest(evhttp_request* req, void* arg);
@@ -189,8 +205,10 @@ Result<std::unique_ptr<HttpsSseApi>> HttpsSseApi::Create(const HttpsSseConfig& c
         config.max_action_index == 0 || config.reply_deadline_ms == 0 || config.heartbeat_ms == 0) {
         return Error{ErrorCode::INVALID_INPUT, HTTPS_LIMIT_ZERO};
     }
-    if ((config.cert_file.empty() || config.key_file.empty()) && !config.dev_self_signed) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
-    if (config.dev_self_signed && config.cert_file.empty() && config.self_signed_dir.empty()) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
+    if (config.cert_file.empty() != config.key_file.empty() ||
+        (config.cert_file.empty() && (!config.dev_self_signed || config.self_signed_dir.empty()))) {
+        return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
+    }
     auto impl{std::make_unique<Impl>(config, backend)};
     if (const Result<void> tls{impl->SetupTls()}; !tls.has_value()) return tls.error();
     if (const Result<void> started{impl->Start()}; !started.has_value()) return started.error();
@@ -202,7 +220,7 @@ HttpsSseApi::HttpsSseApi(std::unique_ptr<Impl> impl) : m_impl{std::move(impl)} {
 
 HttpsSseApi::~HttpsSseApi() { Stop(); }
 
-Result<void> HttpsSseApi::Impl::MakeSelfSigned()
+Result<void> HttpsSseApi::Impl::MakeSelfSigned(const std::string& cert_path, const std::string& key_path)
 {
     EVP_PKEY* key{EVP_EC_gen("P-256")};
     if (key == nullptr) return Error{ErrorCode::STORAGE_FATAL, HTTPS_SELF_SIGNED};
@@ -226,20 +244,18 @@ Result<void> HttpsSseApi::Impl::MakeSelfSigned()
     }
     ok = ok && X509_sign(cert, key, EVP_sha256()) > 0;
     const std::string dir{cfg.self_signed_dir};
-    const std::string cert_path{dir + "/api.crt"};
-    const std::string key_path{dir + "/api.key"};
     const std::string fingerprint_path{dir + "/api.fingerprint"};
     if (ok) {
         ::mkdir(dir.c_str(), 0700);
-        FILE* cf{std::fopen(cert_path.c_str(), "wb")};
+        FILE* cf{CreatePem(cert_path, 0644)};
         ok = cf != nullptr && PEM_write_X509(cf, cert) == 1;
-        if (cf != nullptr) std::fclose(cf);
+        if (cf != nullptr && std::fclose(cf) != 0) ok = false;
+    }
+    if (ok) {
         // The key file is private from its creation (mode 0600 at open), not world-readable until a chmod (review 2026-11-16, R11).
-        const int kfd{::open(key_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
-        FILE* kf{kfd < 0 ? nullptr : ::fdopen(kfd, "wb")};
-        if (kf == nullptr && kfd >= 0) ::close(kfd);
-        ok = ok && kf != nullptr && PEM_write_PrivateKey(kf, key, nullptr, nullptr, 0, nullptr, nullptr) == 1;
-        if (kf != nullptr) std::fclose(kf);
+        FILE* kf{CreatePem(key_path, 0600)};
+        ok = kf != nullptr && PEM_write_PrivateKey(kf, key, nullptr, nullptr, 0, nullptr, nullptr) == 1;
+        if (kf != nullptr && std::fclose(kf) != 0) ok = false;
     }
     if (ok) {
         ok = SSL_CTX_use_certificate(ctx, cert) == 1 && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
@@ -265,18 +281,20 @@ Result<void> HttpsSseApi::Impl::SetupTls()
     SSL_CTX_set_num_tickets(ctx, 0);
     SSL_CTX_set_max_early_data(ctx, 0);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-    if (!cfg.cert_file.empty() && !cfg.key_file.empty()) {
-        if (SSL_CTX_use_certificate_chain_file(ctx, cfg.cert_file.c_str()) != 1 ||
-            SSL_CTX_use_PrivateKey_file(ctx, cfg.key_file.c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
-            return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
-        }
-        X509* cert{SSL_CTX_get0_certificate(ctx)};
-        EVP_PKEY* key{cert != nullptr ? X509_get0_pubkey(cert) : nullptr};
-        if (key == nullptr) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
-        fingerprint = SpkiFingerprint(key);
-        return Ok();
+    const bool use_dev_files{cfg.cert_file.empty()};
+    const std::string cert_path{use_dev_files ? cfg.self_signed_dir + "/api.crt" : cfg.cert_file};
+    const std::string key_path{use_dev_files ? cfg.self_signed_dir + "/api.key" : cfg.key_file};
+    // Only a new datadir needs a new identity. A partial or invalid pair is a startup error.
+    if (use_dev_files && MissingFile(cert_path) && MissingFile(key_path)) return MakeSelfSigned(cert_path, key_path);
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+        return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
     }
-    return MakeSelfSigned();
+    X509* cert{SSL_CTX_get0_certificate(ctx)};
+    EVP_PKEY* key{cert != nullptr ? X509_get0_pubkey(cert) : nullptr};
+    if (key == nullptr) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
+    fingerprint = SpkiFingerprint(key);
+    return Ok();
 }
 
 Result<void> HttpsSseApi::Impl::Start()

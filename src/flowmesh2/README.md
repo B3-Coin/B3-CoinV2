@@ -171,7 +171,7 @@ in-process mesh under drop, delay, skew, partition and crash faults
 is the audit M0-AUD-01. Nothing is linked into the node, wallet or Qt.
 
 ```sh
-git -C /Users/joshesteve/development/on/B3-FlowMesh-hl branch --show-current   # must print: rebirth
+# From the repository root of the Stage 2 checkout:
 cmake -S . -B build-rebirth -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DBUILD_TESTS=ON -DBUILD_FLOWMESH2_FOUNDATION_TESTS=ON -DBUILD_FLOWMESH2=ON \
   -DBUILD_GUI=OFF -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_TX=OFF -DBUILD_UTIL=OFF \
@@ -181,10 +181,9 @@ ctest --test-dir build-rebirth -L flowmesh2 --no-tests=error --output-on-failure
 build-rebirth/bin/fm2-sim --scenario all --seeds 1-32   # JSON on stdout; exit 0 only if every check passed
 ```
 
-Expected after stage 2 step 6 (M5-CLI-01, 2026-11-14): 11 CTests pass
+Expected with Clang: 11 CTests pass
 (`flowmesh2_foundations` with its 19 C1 cases, `flowmesh2_sim`,
-`flowmesh2_sim_cli_determinism`, `flowmesh2_unit` with 567 cases (551 after
-stage 2 step 6; the review fixes of 2026-11-17, ARCHITECTURE 17.3, added 16),
+`flowmesh2_sim_cli_determinism`, `flowmesh2_unit` with 581 Boost cases,
 `flowmesh2_inventory`, `flowmesh2_todo_lint`, `flowmesh2_guards`,
 `flowmesh2_guards_selftest`, `flowmesh2_evidence_selftest`, with Clang
 `flowmesh2_negative_compile` with seven negative controls and a positive one, and
@@ -192,8 +191,9 @@ stage 2 step 6; the review fixes of 2026-11-17, ARCHITECTURE 17.3, added 16),
 `fm2-cli`). After R14 and the review fixes (O-89 to O-92) there were 10 CTests and
 526 cases.
 
-To run a regtest cluster by hand (stage 2; REGTEST only, DEV parts until
-stage 3, ARCHITECTURE.md O-105):
+For a local Stage 2 preview, use the loopback cluster and synthetic balances.
+`ctest --test-dir build-rebirth -R '^flowmesh2_e2e_regtest$' -V` runs a trade
+and checks restart catch-up. To run the cluster by hand (ARCHITECTURE.md O-105):
 
 ```sh
 build-rebirth/bin/fm2-keygen --out /tmp/fm2 --seats 4            # genesis.json, seat<index>/seat.key, seat<index>/transport.key
