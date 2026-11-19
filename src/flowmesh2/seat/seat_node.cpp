@@ -140,6 +140,9 @@ Result<void> SeatNode::BuildComponents(bool restart)
     m_pbft.reset();
     m_proposed.reset();
     m_proposed_ids.clear();
+    // A refused journal tail leaves the seat read-only. Starting agreement
+    // could sign during view recovery, before the first message or tick.
+    if (Fenced()) return Ok();
     if (m_config.seat_count == 1) {
         const AgreementParts agreement_parts{m_config.profile, *m_chain, m_seats, *m_signer, *m_signer_log, *m_commit_log};
         Result<std::unique_ptr<agreement::Agreement>> certifier{m_factory(agreement_parts)};
@@ -329,16 +332,17 @@ Result<SealReport> SeatNode::Finish(uint64_t height, state::Candidate candidate,
 
 // ---- Multi-seat (k > 1) --------------------------------------------------------------
 
-bool SeatNode::IsLeader() { return m_pbft != nullptr && m_pbft->IsLeader(); }
+bool SeatNode::IsLeader() { return !Fenced() && m_pbft != nullptr && m_pbft->IsLeader(); }
 
 std::optional<agreement::PbftStatus> SeatNode::AgreementStatus()
 {
-    if (m_pbft == nullptr) return std::nullopt;
+    if (Fenced() || m_pbft == nullptr) return std::nullopt;
     return m_pbft->Status();
 }
 
 Result<uint64_t> SeatNode::ProposeSlot()
 {
+    if (Fenced()) return Error{ErrorCode::FENCED, SEAT_FENCED};
     if (m_pbft == nullptr) return Error{ErrorCode::INVALID_INPUT, SEAT_MULTI_SEAT};
     if (!m_pbft->IsLeader()) return Error{ErrorCode::INVALID_INPUT, SEAT_NOT_LEADER};
     // A NEW_VIEW selected a header: re-propose it when this seat holds it, with the parent certificate the header binds; fetch
@@ -367,6 +371,7 @@ Result<uint64_t> SeatNode::ProposeSlot()
 
 Result<void> SeatNode::OnFrame(const net::InboundFrame& frame)
 {
+    if (Fenced()) return Error{ErrorCode::FENCED, SEAT_FENCED};
     if (m_pbft == nullptr) return Error{ErrorCode::INVALID_INPUT, SEAT_MULTI_SEAT};
     if (frame.lane == net::Lane::BULK) return OnBulk(frame);
     if (frame.lane != net::Lane::CRITICAL && frame.lane != net::Lane::PROPOSAL) return Ok();
@@ -387,8 +392,9 @@ Result<void> SeatNode::OnFrame(const net::InboundFrame& frame)
 
 Result<void> SeatNode::Tick(uint64_t now_ms)
 {
-    if (m_pbft == nullptr) return Error{ErrorCode::INVALID_INPUT, SEAT_MULTI_SEAT};
     m_now_ms = std::max(m_now_ms, now_ms);
+    if (Fenced()) return Ok();
+    if (m_pbft == nullptr) return Error{ErrorCode::INVALID_INPUT, SEAT_MULTI_SEAT};
     const Result<void> ticked{m_pbft->OnTimeout(now_ms)};
     if (!ticked.has_value()) {
         if (ticked.error().code == ErrorCode::STORAGE_FATAL || ticked.error().code == ErrorCode::FENCED) Fence(ticked.error());
@@ -396,7 +402,7 @@ Result<void> SeatNode::Tick(uint64_t now_ms)
     }
     // The catch-up driver (O-101): one request in flight, retried with a doubling period.
     const agreement::PbftStatus status{m_pbft->Status()};
-    if (status.halted || m_admission->Fenced()) return Ok();
+    if (status.halted) return Ok();
     const uint64_t next{m_owner->Head()->Header().height + 1};
     const bool behind{status.ahead_hint > next};
     const bool needs_proposal{status.leader && status.selected_missing};
@@ -425,7 +431,7 @@ Result<void> SeatNode::Tick(uint64_t now_ms)
 
 void SeatNode::OnLocalWork()
 {
-    if (m_pbft != nullptr) m_pbft->OnLocalWork();
+    if (!Fenced() && m_pbft != nullptr) m_pbft->OnLocalWork();
 }
 
 uint32_t SeatNode::NextPeer()
@@ -560,6 +566,7 @@ Result<void> SeatNode::OnBulk(const net::InboundFrame& frame)
 
 Result<void> SeatNode::ApplyFetched(const storage::DecisionRecord& record)
 {
+    if (Fenced()) return Error{ErrorCode::FENCED, SEAT_FENCED};
     const std::shared_ptr<const state::HeadView> head{m_owner->Head()};
     const uint64_t height{record.header.height};
     if (height != head->Header().height + 1) return Error{ErrorCode::STALE_PARENT, SEAT_SYNC_SLOT};
@@ -608,6 +615,7 @@ Result<void> SeatNode::ApplyFetched(const storage::DecisionRecord& record)
 
 Result<std::optional<SealReport>> SeatNode::Complete()
 {
+    if (Fenced()) return Ok(std::optional<SealReport>{});
     if (m_pbft == nullptr) return Error{ErrorCode::INVALID_INPUT, SEAT_MULTI_SEAT};
     std::optional<agreement::Decision> decision{m_pbft->TakeDecision()};
     if (!decision.has_value()) return Ok(std::optional<SealReport>{});

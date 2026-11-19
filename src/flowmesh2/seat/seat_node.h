@@ -312,7 +312,7 @@ public:
     storage::SignerLog& SignerLog() { return *m_signer_log; }
     storage::SeatSigner& Signer() { return *m_signer; }
     agreement::EvidenceStore& Evidence() { return *m_evidence; }
-    //! True once STORAGE_FATAL, FENCED or AUTHORITY_CHANGED fenced admission.
+    //! A fenced seat stops admission, voting and applying decisions. The read API stays available.
     bool Fenced() const { return m_admission->Fenced(); }
 
 private:

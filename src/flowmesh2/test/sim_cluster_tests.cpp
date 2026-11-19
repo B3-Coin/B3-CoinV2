@@ -33,6 +33,26 @@ using namespace flowmesh2::test;
 
 BOOST_AUTO_TEST_SUITE(sim_cluster_tests)
 
+BOOST_AUTO_TEST_CASE(a_fenced_seat_stops_agreement_activity)
+{
+    TraceRecorder trace;
+    Result<std::unique_ptr<SimCluster>> created{SimCluster::Create(4, SimNodeConfig{}, trace)};
+    RequireOk(created, "SimCluster::Create(4)");
+    SimCluster& cluster{**created};
+    const std::optional<uint32_t> leader{cluster.Leader()};
+    BOOST_REQUIRE(leader.has_value());
+    SimNode& node{cluster.Node(*leader)};
+    node.Admitter().Fence();
+    const auto before{node.SignerJournal().Status()};
+
+    BOOST_CHECK(!node.IsLeader());
+    RequireError(node.ProposeSlot(), ErrorCode::FENCED, "proposal while fenced");
+    RequireError(node.OnFrame(net::InboundFrame{(*leader + 1) % 4, net::Lane::CRITICAL, {}}), ErrorCode::FENCED, "frame while fenced");
+    RequireOk(node.Tick(10'000), "tick while fenced");
+    BOOST_CHECK_EQUAL(node.SignerJournal().Status().appended_seq, before.appended_seq);
+    BOOST_CHECK_EQUAL(cluster.Fabric()->Queued(), 0U);
+}
+
 BOOST_AUTO_TEST_CASE(the_fabric_delivers_only_what_the_simulator_hands_over)
 {
     Result<net::InProcessMesh> created{net::InProcessSeatMesh::Create(TestMeshConfig(0, 4), 4, /*queue_capacity=*/2)};
