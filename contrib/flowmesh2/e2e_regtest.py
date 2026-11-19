@@ -19,7 +19,9 @@ catches up to the others' head and shows the deposit and the trade, then
 stops everything. Exit
 code 0 only if every step held.
 
-REGTEST only: the dev chain file replaces the b3d adapter (stage 3). This
+REGTEST only: the dev chain file supplies synthetic blocks to the adapter.
+With a nonzero depth, the driver proves the first deposit stays hidden
+until enough empty successor blocks arrive. This
 driver's own reads talk TLS without verifying the self-signed certificate (a
 test on loopback); fm2-cli pins each seat's SPKI fingerprint from its ready
 file.
@@ -115,10 +117,11 @@ class Cluster:
             os.remove(ready)
         log = open(os.path.join(self.work, f"seat{i}.out"), "ab")
         self.logs[i] = log
+        depth_args = ["--dev-finality-depth", str(self.args.dev_finality_depth)] if self.args.dev_finality_depth else []
         self.procs[i] = subprocess.Popen(
             [self.args.fm2d, "--datadir", datadir, "--genesis", self.genesis, "--seat", str(i),
              "--keys", os.path.join(self.keys, f"seat{i}"), "--devchain", self.devchain, "--log", "file",
-             "--heartbeat-ms", "300"],
+             "--heartbeat-ms", "300", *depth_args],
             stdout=log, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -184,6 +187,14 @@ class Cluster:
             cmd += [account, asset, str(amount)]
         run(cmd)
 
+    def dev_blocks(self):
+        lines = run([self.args.devchain, "--file", self.devchain, "list"]).splitlines()
+        return [(int(height), block_hash) for height, block_hash, _ in (line.split() for line in lines)]
+
+    def deepen_deposit(self):
+        for _ in range(self.args.dev_finality_depth):
+            run([self.args.devchain, "--file", self.devchain, "--genesis", self.genesis, "advance"])
+
     def cli(self, who, command, expect_code=0, timeout=90):
         """fm2-cli as client `who` (its key and outbox under the work dir); the JSON object it printed."""
         cmd = [self.args.cli, "--genesis", self.genesis, "--key", os.path.join(self.work, f"{who}.key"),
@@ -226,6 +237,12 @@ def balance_of(state_body, asset_hex):
     return 0
 
 
+def check_anchor(state_body, expected):
+    scope = state_body["head"]["scope"]
+    if (scope["authority_revision"], scope["anchor"]) != expected or scope["epoch"] != 0:
+        raise RuntimeError(f"expected certified chain anchor {expected} in epoch 0, got {scope}")
+
+
 def check_keygen_ports(keygen, workdir):
     # Port 65535 is usable. Validation must use the final seat count in either argument order.
     valid = os.path.join(workdir, "port-boundary")
@@ -254,6 +271,7 @@ def main():
     parser.add_argument("--fm2d", required=True)
     parser.add_argument("--cli", required=True)
     parser.add_argument("--workdir", required=True)
+    parser.add_argument("--dev-finality-depth", type=int, default=0)
     args = parser.parse_args()
     cluster = Cluster(args)
     steps = []
@@ -287,12 +305,29 @@ def main():
         rusd = cluster.doc["assets"]["rUSD"]
         b3 = cluster.doc["assets"]["B3"]
         cluster.deposit([(alice, "rUSD", 1_000_000_000), (bob, "B3", 10_000_000_000)])
+        first_anchor = cluster.dev_blocks()[-1]
+        if args.dev_finality_depth:
+            # Wait for several certified heartbeats after the append, so this
+            # checks depth gating rather than sampling before a seat polls.
+            target = max(cluster.health(i)["published_height"] for i in range(cluster.k)) + 3
+            cluster.wait(lambda: all(cluster.health(i)["published_height"] >= target for i in range(cluster.k)),
+                         "heartbeats while the first deposit is still shallow")
+            base_anchor = (cluster.doc["base"]["height"], cluster.doc["base"]["hash"])
+            for i in range(cluster.k):
+                shallow = cluster.state(i, alice)
+                check_anchor(shallow, base_anchor)
+                if balance_of(shallow, rusd) not in (0, None):
+                    raise RuntimeError(f"seat {i} credited the deposit before its depth requirement")
+            steps.append("all seats withheld the shallow deposit while certifying heartbeats")
+            cluster.deepen_deposit()
 
         def funded():
             seen = [balance_of(cluster.state(i, alice), rusd) for i in range(cluster.k)]
             return seen if all(v == 1_000_000_000 for v in seen) else None
         cluster.wait(funded, "alice's deposit on every seat", timeout=60)
-        steps.append("deposit of block 130 settled on every seat")
+        for i in range(cluster.k):
+            check_anchor(cluster.state(i, alice), first_anchor)
+        steps.append(f"deposit of block {first_anchor[0]} settled under the expected chain anchor on every seat")
         # The trade: bob's ask rests in one slot, alice's bid fills it in a later one (a same-slot cross is M3-ENG-02).
         ask = cluster.cli("bob", ["place", "--market", "B3/rUSD", "--side", "sell", "--price", "100", "--lots", "5", "--wait", "--wait-ms", "60000"])
         if ask.get("accepted_by") != cluster.k or ask.get("result", {}).get("status") != "INCLUDED" or not ask["result"].get("verified"):
@@ -343,6 +378,8 @@ def main():
             raise RuntimeError(f"seat 3 exit code {code}")
         steps.append("seat 3 stopped cleanly")
         cluster.deposit([(alice, "rUSD", 5)])
+        second_anchor = cluster.dev_blocks()[-1]
+        cluster.deepen_deposit()
 
         # More slots than the old sixteen-record catch-up ring could serve (review of 2026-11-16, defect 2).
         gap = 20
@@ -375,9 +412,13 @@ def main():
         steps.append("a slot from restarted seat 3 verified using its original TLS pin")
         # Every seat agrees on alice's balances and bob's.
         for i in range(cluster.k):
-            if balance_of(cluster.state(i, bob), b3) != 10_000_000_000 - 5_000_000 or balance_of(cluster.state(i, alice), b3) != 5_000_000:
+            alice_on_seat = cluster.state(i, alice)
+            check_anchor(alice_on_seat, second_anchor)
+            if (balance_of(cluster.state(i, bob), b3) != 10_000_000_000 - 5_000_000
+                    or balance_of(alice_on_seat, b3) != 5_000_000
+                    or balance_of(alice_on_seat, rusd) != 1_000_000_000 - 500 + 5):
                 raise RuntimeError(f"seat {i} disagrees on the balances")
-        steps.append("every seat agrees on every balance")
+        steps.append("every seat agrees on balances and the second deposit's chain anchor after catch-up")
         codes = [cluster.stop(i) for i in range(cluster.k)]
         if any(c != 0 for c in codes):
             raise RuntimeError(f"exit codes {codes}")

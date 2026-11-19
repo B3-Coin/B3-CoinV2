@@ -11,6 +11,7 @@
 #include <charconv>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -22,12 +23,13 @@
  * dev chain file every fm2d of the cluster tails (dev/dev_chain_file.h).
  *
  *   fm2-devchain --file <devchain.log> --genesis <genesis.json> deposit <account-hex> <asset-name> <amount> [...]
+ *   fm2-devchain --file <devchain.log> --genesis <genesis.json> advance
  *   fm2-devchain --file <devchain.log> list
  *
  * `deposit` appends one block at the next height holding one DepositFact per
- * triple (cursor (height, i), outpoint DevChainOutpoint(height, i)); `list`
- * prints every block. The deposit is a regtest convenience, not a chain
- * fact anyone verified: stage 3 replaces this file with the b3d adapter.
+ * triple (cursor (height, i), outpoint DevChainOutpoint(height, i)); `advance`
+ * appends an empty successor block and `list` prints every block. Deposits
+ * are synthetic facts for the regtest finalized adapter feeder.
  */
 // Core's clientversion.cpp (bitcoin_common) refers to this; every executable
 // defines it, as bitcoind and bitcoin-cli do. Nothing here is translated.
@@ -41,6 +43,7 @@ int Usage(std::string_view problem)
 {
     std::cerr << "fm2-devchain: " << problem << "\n"
               << "usage: fm2-devchain --file <devchain.log> --genesis <genesis.json> deposit <account-hex> <asset> <amount> [...]\n"
+              << "       fm2-devchain --file <devchain.log> --genesis <genesis.json> advance\n"
               << "       fm2-devchain --file <devchain.log> list\n";
     return 2;
 }
@@ -83,9 +86,14 @@ int main(int argc, char** argv)
         }
         return 0;
     }
-    if (rest[0] != "deposit") return Usage("unknown command " + rest[0]);
-    if (genesis_path.empty()) return Usage("--genesis is required for deposit");
-    if ((rest.size() - 1) % 3 != 0 || rest.size() == 1) return Usage("deposit takes <account-hex> <asset> <amount> triples");
+    if (rest[0] == "deposit") {
+        if ((rest.size() - 1) % 3 != 0 || rest.size() == 1) return Usage("deposit takes <account-hex> <asset> <amount> triples");
+    } else if (rest[0] == "advance") {
+        if (rest.size() != 1) return Usage("advance takes no arguments");
+    } else {
+        return Usage("unknown command " + rest[0]);
+    }
+    if (genesis_path.empty()) return Usage("--genesis is required for " + rest[0]);
     std::ifstream in{genesis_path};
     if (!in) return Usage("cannot read " + genesis_path);
     std::stringstream buffer;
@@ -100,7 +108,9 @@ int main(int argc, char** argv)
         std::cerr << "fm2-devchain: " << existing.error().detail << "\n";
         return 1;
     }
-    const uint32_t height{existing->empty() ? doc->base.height + 1 : existing->back().height + 1};
+    const uint32_t previous{existing->empty() ? doc->base.height : existing->back().height};
+    if (previous >= std::numeric_limits<uint32_t>::max() - 1) return Usage("no height remains for another block and its end cursor");
+    const uint32_t height{previous + 1};
     dev::DevChainBlock block;
     block.height = height;
     block.hash = dev::DevChainBlockHash(height);

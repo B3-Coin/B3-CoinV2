@@ -2,10 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <flowmesh2/chain/b3d_adapter.h>
 #include <flowmesh2/core/params.h>
 #include <flowmesh2/dev/dev_budget.h>
 #include <flowmesh2/dev/dev_chain_file.h>
-#include <flowmesh2/dev/fake_chain.h>
 #include <flowmesh2/net/https_sse_api.h>
 #include <flowmesh2/net/sync.h>
 #include <flowmesh2/net/tcp_mesh.h>
@@ -29,21 +29,23 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 /** fm2d: one FlowMesh V2 seat as a process (stage 2 step 5, M5-NODE-01;
  * ARCHITECTURE.md O-105). REGTEST only in this stage: the chain source is
- * the shared dev chain file (dev/dev_chain_file.h, DEV ONLY) until the b3d
- * adapter lands (stage 3), the budget is the unlimited dev budget, and the
+ * the shared dev chain file (dev/dev_chain_file.h, DEV ONLY), fed through
+ * B3dFinalizedAdapter. The budget is the unlimited dev budget, and the
  * seat serves the HTTPS + SSE API itself (N-R11 deferred, O-104).
  *
  *   fm2d --datadir <dir> --genesis <genesis.json> --seat <index> --keys <dir>
- *        --devchain <file> [--listen <ip>] [--mesh-port <port>]
+ *        --devchain <file> [--dev-finality-depth <blocks>] [--listen <ip>] [--mesh-port <port>]
  *        [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms 1000]
  *        [--log console|file|both]
  *
@@ -53,7 +55,7 @@
  * file journals live in <datadir>/signer and <datadir>/commit (created on
  * the first start, recovered afterwards: logs rebuilt, state restored, the
  * agreement resumes its durable view state); the dev chain file is replayed
- * into the fake chain adapter and then tailed; the TCP mesh binds; the HTTPS
+ * into the finalized adapter and then tailed; the TCP mesh binds; the HTTPS
  * API binds with a self-signed certificate written to <datadir>; then
  * <datadir>/fm2d.ready names the ports and the fingerprint.
  *
@@ -79,6 +81,7 @@ int Usage(std::string_view problem)
 {
     std::cerr << "fm2d: " << problem << "\n"
               << "usage: fm2d --datadir <dir> --genesis <genesis.json> --seat <i> --keys <dir> --devchain <file>\n"
+              << "            [--dev-finality-depth <blocks>]\n"
               << "            [--listen <ip>] [--mesh-port <port>] [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms <ms>] [--log console|file|both]\n";
     return 2;
 }
@@ -148,6 +151,7 @@ struct Options {
     bool seat_given{false};
     fs::path keys;
     fs::path devchain;
+    uint32_t dev_finality_depth{0};
     std::string listen{"127.0.0.1"};
     std::optional<uint16_t> mesh_port;
     std::string api_bind{"127.0.0.1"};
@@ -187,6 +191,10 @@ int main(int argc, char** argv)
             opt.keys = fs::PathFromString(value);
         } else if (arg == "--devchain") {
             opt.devchain = fs::PathFromString(value);
+        } else if (arg == "--dev-finality-depth") {
+            const std::optional<uint64_t> depth{ParseU64(value)};
+            if (!depth || *depth > std::numeric_limits<uint32_t>::max()) return Usage("bad dev finality depth");
+            opt.dev_finality_depth = static_cast<uint32_t>(*depth);
         } else if (arg == "--listen") {
             opt.listen = value;
         } else if (arg == "--mesh-port") {
@@ -263,20 +271,30 @@ int main(int argc, char** argv)
                 : storage::FileJournal::CreateNew(commit_dir, storage::JournalRole::COMMIT, 2, storage::DEFAULT_SEGMENT_BYTES)};
     if (!commit_journal.has_value()) return Fail("commit journal", commit_journal.error());
 
-    // The chain: the shared dev chain file replayed into the fake adapter.
-    Result<std::unique_ptr<dev::FakeChainAdapter>> chain{dev::FakeChainAdapter::Create(doc->network, authority, *seats, doc->base)};
-    if (!chain.has_value()) return Fail("chain adapter", chain.error());
+    // The shared dev file has no B3 node behind it. Derive parent links and
+    // pin each synthetic block on arrival. The adapter still enforces depth.
+    Result<std::unique_ptr<chain::B3dFinalizedAdapter>> adapter{
+        chain::B3dFinalizedAdapter::Create(doc->network, chain::B3dAdapterConfig{.min_depth = opt.dev_finality_depth}, authority, *seats, doc->base)};
+    if (!adapter.has_value()) return Fail("chain adapter", adapter.error());
     dev::DevChainTail tail{opt.devchain};
-    const auto feed_chain{[&]() -> Result<size_t> {
+    const auto feed_chain{[&]() -> Result<bool> {
         Result<std::vector<dev::DevChainBlock>> blocks{tail.Poll()};
         if (!blocks.has_value()) return blocks.error();
-        for (const dev::DevChainBlock& block : *blocks) {
-            if (const Result<Anchor> appended{(*chain)->AppendBlock(block.hash, block.facts)}; !appended.has_value()) return appended.error();
-            LogInfo("fm2d devchain block %u with %u fact(s)", block.height, block.facts.size());
+        if (blocks->empty()) return Ok(false);
+        const FactCursor before{(*adapter)->End()};
+        Anchor tip{(*adapter)->Tip()};
+        for (dev::DevChainBlock& block : *blocks) {
+            const Anchor next{block.height, block.hash};
+            const size_t fact_count{block.facts.size()};
+            if (const Result<void> connected{(*adapter)->OnConnected(chain::ChainBlock{next, tip.hash, std::move(block.facts), std::nullopt})};
+                !connected.has_value()) return connected.error();
+            if (const Result<void> finalized{(*adapter)->OnFinalized(next)}; !finalized.has_value()) return finalized.error();
+            tip = next;
+            LogInfo("fm2d devchain block %u with %u fact(s)", block.height, fact_count);
         }
-        return Ok(blocks->size());
+        return Ok(before < (*adapter)->End());
     }};
-    if (const Result<size_t> fed{feed_chain()}; !fed.has_value()) return Fail("dev chain", fed.error());
+    if (const Result<bool> fed{feed_chain()}; !fed.has_value()) return Fail("dev chain", fed.error());
     Result<std::unique_ptr<dev::UnlimitedDevBudget>> budget{dev::UnlimitedDevBudget::Create(*profile)};
     if (!budget.has_value()) return Fail("budget", budget.error());
 
@@ -307,7 +325,7 @@ int main(int argc, char** argv)
     GetRandBytes(std::span<unsigned char>{reinterpret_cast<unsigned char*>(&stream_epoch), sizeof(stream_epoch)});
     config.stream_epoch = stream_epoch == 0 ? 1 : stream_epoch;
     seat::SeatNodeParts parts;
-    parts.chain = chain->get();
+    parts.chain = adapter->get();
     parts.signer_journal = signer_journal->get();
     parts.commit_journal = commit_journal->get();
     parts.budget = budget->get();
@@ -372,11 +390,11 @@ int main(int argc, char** argv)
         const uint64_t now{now_ms()};
         if (now - last_chain_poll_ms >= 50) {
             last_chain_poll_ms = now;
-            if (const Result<size_t> fed{feed_chain()}; !fed.has_value()) {
+            if (const Result<bool> fed{feed_chain()}; !fed.has_value()) {
                 // The tail has already consumed the fetched batch. Stop before another slot can use a partial feed.
                 exit_code = Fail("dev chain", fed.error());
                 break;
-            } else if (*fed > 0) {
+            } else if (*fed) {
                 (*node)->OnLocalWork();
             }
         }
@@ -394,7 +412,7 @@ int main(int argc, char** argv)
             const std::optional<agreement::PbftStatus> status{(*node)->AgreementStatus()};
             if (status.has_value() && !status->proposal_accepted && !status->changing && !status->decided && !status->halted) {
                 const bool pending_actions{(*node)->Pool().Size() > 0};
-                const bool pending_facts{(*chain)->End() > (*node)->Owner().Head()->Header().facts_to};
+                const bool pending_facts{(*adapter)->End() > (*node)->Owner().Head()->Header().facts_to};
                 const bool heartbeat_due{now - last_decided_ms >= opt.heartbeat_ms};
                 if ((pending_actions || pending_facts || heartbeat_due) && now - last_propose_refused_ms >= PROPOSE_RETRY_MS) {
                     const Result<uint64_t> proposed{(*node)->ProposeSlot()};

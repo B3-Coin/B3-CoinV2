@@ -256,8 +256,8 @@ if(BUILD_FLOWMESH2)
 
   # daemon/ (stage 2 step 5, M5-NODE-01): fm2d, one seat as a process over
   # file journals, the TCP mesh and the HTTPS + SSE API. REGTEST only in this
-  # stage: it links fm2_dev for the shared dev chain file and the dev budget
-  # (the b3d adapter is stage 3). Never bitcoin_node (guard rule 3).
+  # stage: it links fm2_dev for the synthetic block source and dev budget.
+  # The source feeds B3dFinalizedAdapter. Never bitcoin_node (guard rule 3).
   add_executable(fm2_daemon daemon/fm2d_main.cpp)
   set_target_properties(fm2_daemon PROPERTIES OUTPUT_NAME fm2d)
   target_link_libraries(fm2_daemon PRIVATE core_interface fm2_warnings fm2_dev fm2_netio)
@@ -514,6 +514,7 @@ if(BUILD_FLOWMESH2)
       --fm2d $<TARGET_FILE:fm2_daemon>
       --cli $<TARGET_FILE:fm2_cli>
       --workdir ${FM2_TEST_TMP}/e2e
+      --dev-finality-depth 1
   )
   set_tests_properties(flowmesh2_e2e_regtest PROPERTIES LABELS "flowmesh2;isolated;outline;e2e")
   fm2_test_timeout(flowmesh2_e2e_regtest 300)

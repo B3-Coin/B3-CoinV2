@@ -31,8 +31,8 @@
  * neither reads the node: b3d feeds them through the narrow link below, from
  * its own ConnectTip, DisconnectTip and finality hooks (the node side,
  * MB1-ADP-07, lives outside src/flowmesh2/ and is owner-gated). Until that
- * link exists in b3d, the regtest daemon feeds the fake adapter from the
- * shared dev chain file (daemon/fm2d_main.cpp).
+ * link exists in b3d, the regtest daemon feeds this adapter synthetic blocks
+ * from the shared dev chain file (daemon/fm2d_main.cpp).
  *
  * - B3dTrustedFactsAdapter (DEX-1 regtest mode, D8): "trusted facts", depth
  *   only, no finality, same operator. Create refuses every chain type but

@@ -183,7 +183,7 @@ build-rebirth/bin/fm2-sim --scenario all --seeds 1-32   # JSON on stdout; exit 0
 
 Expected with Clang: 11 CTests pass
 (`flowmesh2_foundations` with its 19 C1 cases, `flowmesh2_sim`,
-`flowmesh2_sim_cli_determinism`, `flowmesh2_unit` with 581 Boost cases,
+`flowmesh2_sim_cli_determinism`, `flowmesh2_unit` (see [test inventory](test/INVENTORY.txt)),
 `flowmesh2_inventory`, `flowmesh2_todo_lint`, `flowmesh2_guards`,
 `flowmesh2_guards_selftest`, `flowmesh2_evidence_selftest`, with Clang
 `flowmesh2_negative_compile` with seven negative controls and a positive one, and
@@ -207,7 +207,14 @@ build-rebirth/bin/fm2-devchain --file /tmp/fm2/devchain.log --genesis /tmp/fm2/g
 curl -k https://127.0.0.1:18800/v2/health                        # -k: the self-signed regtest certificate
 ```
 
-Every seat tails the same dev chain file. The client (`fm2-cli`, M5-CLI-01,
+Every seat tails the same synthetic chain file through the finalized adapter.
+To rehearse depth gating, start every seat with `--dev-finality-depth 1` on
+fresh demo datadirs. After each faucet deposit, run `fm2-devchain --file
+/tmp/fm2/devchain.log --genesis /tmp/fm2/genesis.json advance` to append an
+empty successor block. The default depth of zero preserves immediate synthetic
+deposits. The four-seat CTest uses depth one.
+
+The client (`fm2-cli`, M5-CLI-01,
 ARCHITECTURE.md O-106) signs once, keeps the exact bytes in a durable outbox,
 posts them to every seat and verifies every answer with b3verify against
 genesis.json; it pins each seat's SPKI fingerprint (from `fm2d.ready` or

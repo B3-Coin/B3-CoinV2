@@ -20,11 +20,11 @@
 #include <vector>
 
 /** The shared dev chain of a regtest cluster (stage 2 step 5, M5-NODE-01;
- * O-105). DEV ONLY (fm2_dev): until the b3d adapter lands (stage 3,
- * MB1-ADP-06) every fm2d of a regtest cluster tails ONE append-only file of
- * scripted blocks and feeds them to its FakeChainAdapter, so every seat sees
- * exactly the same facts in the same order (M4-AGR-12) and a restarted seat
- * replays the whole chain from the file (its anchors come back).
+ * O-105). DEV ONLY (fm2_dev): every fm2d of a regtest cluster tails the same
+ * append-only file of scripted blocks. Each seat connects and finalizes them
+ * through B3dFinalizedAdapter in order and replays the file before recovering
+ * its journals. The file supplies synthetic blocks until the B3 node link
+ * (MB1-ADP-07) supplies actual blocks and finality.
  *
  * Record: `u32 len | u32 crc32c(payload) | payload`, payload =
  * `u32 height | hash (32) | u32 n | n x (u32 len | fact bytes)` (EncodeFact),
