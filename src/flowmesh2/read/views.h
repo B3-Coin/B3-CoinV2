@@ -158,6 +158,8 @@ public:
 
     //! The number of accounts (v0 leaves).
     size_t AccountCount() const { return m_accounts.size(); }
+    //! Full ordered account witness for an opt-in native regtest checkpoint.
+    std::span<const AccountLeafV0> AccountLeaves() const { return m_accounts; }
     //! The leaf of `account`, its proof and the roots; nullopt if the state has no such account (v0 has no absence proof).
     std::optional<AccountWitness> Account(const AccountId& account) const;
 

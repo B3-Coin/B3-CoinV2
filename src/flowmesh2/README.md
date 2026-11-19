@@ -278,3 +278,32 @@ cmake --build build-fm2-native-stage3 --target b3coind b3coin-cli --parallel 4
 python3 -B test/functional/feature_flowmesh2_native_regtest.py \
   --configfile build-fm2-native-stage3/test/config.ini --fm2bindir build-rebirth/bin
 ```
+
+### Native settlement checkpoints
+
+Build with `-DBUILD_FLOWMESH2=ON -DBUILD_FLOWMESH2_FOUNDATION_TESTS=ON
+-DENABLE_REGTEST_SETTLEMENT=ON` in addition to the native B3 flags above.
+Use the `checkpoint_auth` printed by native `fm2-keygen` as
+`-b3fm2checkpointauth=<hash>` on every node of a fresh unpruned modern
+FlowMesh regtest chain. The hash pins the B3 vault, FlowMesh domain and
+genesis seats. Add `--b3-checkpoint-out <path>` to one `fm2d` to write the
+latest eligible witness from a durably applied slot.
+
+At B3's A3 activation or later, a relay can pass the witness's `proof` hex
+to `createfm2regtestcheckpoint`, fund the resulting transaction with
+`fundrawtransaction`, sign it with the wallet, and broadcast it.
+`getfm2regtestcheckpoint` reports the connected head or null. The first
+witness starts at sequence 1 with a zero parent. Subsequent relays replace
+the initial 8 bytes with the next sequence in little-endian order and the
+next 32 bytes with the previous checkpoint ID in Bitcoin wire byte order.
+
+B3 verifies the FlowMesh quorum and the complete bounded native account
+witness. It checks the signed liabilities against indexed VaultV2 deposits
+through the certified finalized B3 block. The index advances on block
+connection and discards the orphaned suffix on a reorg. Startup and reindex
+rebuild the index from block files. Witnesses carry account leaves and should
+be used with disposable regtest accounts. Withdrawal effects and production
+performance qualification are tracked separately.
+
+To test settlement with two native deposits, four B3 nodes and four FlowMesh
+seats, add `--settlement` to the functional command above.

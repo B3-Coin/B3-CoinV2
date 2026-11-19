@@ -94,6 +94,7 @@ struct GenesisDoc {
     static Result<GenesisDoc> Parse(std::string_view json);
 
     uint256 Domain() const;
+    Result<std::vector<SeatRegistration>> SeatRegistrations() const;
     Result<SeatSet> SeatSetOf() const;
     AuthorityVersion Authority(const ProfileParams& profile, const SeatSet& seats) const;
     Result<std::vector<MarketDescriptor>> Descriptors() const;

@@ -9,6 +9,7 @@
 #include <flowmesh2/netio/api_json.h>
 #include <flowmesh2/netio/genesis_doc.h>
 #include <flowmesh2/netio/mesh_handshake.h>
+#include <flowmesh2/verify/regtest_checkpoint.h>
 #include <key.h>
 #include <pubkey.h>
 #include <random.h>
@@ -239,5 +240,8 @@ int main(int argc, char** argv)
         }
     }
     std::cout << "fm2-keygen: wrote " << fs::PathToString(out / fs::u8path("genesis.json")) << " and " << seats << " seat key directories\n";
+    if (b3_vault) {
+        std::cout << "checkpoint_auth=" << verify::RegtestCheckpointAuthority(*b3_vault, domain, seat_set->Root()).GetHex() << "\n";
+    }
     return 0;
 }

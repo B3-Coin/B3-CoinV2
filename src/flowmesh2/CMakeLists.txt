@@ -24,8 +24,8 @@ set_tests_properties(flowmesh2_foundations PROPERTIES TIMEOUT 60 LABELS "flowmes
 # Rebirth outline (branch `rebirth`): see ARCHITECTURE.md and TODO.md.
 # The C1 block above stays byte-identical. Everything below exists only with
 # BUILD_FLOWMESH2=ON, which the top-level CMakeLists.txt accepts only together
-# with BUILD_TESTS=ON and BUILD_FLOWMESH2_FOUNDATION_TESTS=ON. No target here is
-# linked by bitcoin_node, bitcoin_common, b3coind, the wallet or Qt.
+# with BUILD_TESTS=ON and BUILD_FLOWMESH2_FOUNDATION_TESTS=ON. The optional
+# regtest settlement build links only the isolated verification library into B3.
 if(BUILD_FLOWMESH2)
   if(NOT TARGET Python3::Interpreter)
     message(FATAL_ERROR "BUILD_FLOWMESH2 requires a Python 3 interpreter for the flowmesh2 lint CTests")
@@ -176,6 +176,7 @@ if(BUILD_FLOWMESH2)
   # can verify without the engine, the ledger or storage.
   add_library(fm2_verify STATIC
     verify/b3verify.cpp
+    verify/regtest_checkpoint.cpp
   )
   target_link_libraries(fm2_verify
     PRIVATE
@@ -185,6 +186,14 @@ if(BUILD_FLOWMESH2)
       fm2_types
       bitcoin_crypto
   )
+
+  # Optional regtest B3 validation uses only deterministic types and proofs.
+  if(ENABLE_REGTEST_SETTLEMENT)
+    target_sources(bitcoin_node PRIVATE ../node/fm2_regtest_checkpoint.cpp)
+    target_compile_definitions(bitcoin_common PRIVATE B3_REGTEST_SETTLEMENT)
+    target_compile_definitions(bitcoin_node PRIVATE B3_REGTEST_SETTLEMENT)
+    target_link_libraries(bitcoin_node PRIVATE fm2_verify)
+  endif()
 
   # netio/ (stage 2, M4-NET-01): the TCP seat mesh, in namespaces
   # flowmesh2::netio (channel, handshake) and flowmesh2::net (the
@@ -250,7 +259,7 @@ if(BUILD_FLOWMESH2)
   # here links bitcoin_node (guard rule 3: no V1 flowmesh:: symbol).
   add_executable(fm2_keygen dev/fm2_keygen_main.cpp)
   set_target_properties(fm2_keygen PROPERTIES OUTPUT_NAME fm2-keygen)
-  target_link_libraries(fm2_keygen PRIVATE core_interface fm2_warnings fm2_dev fm2_netio)
+  target_link_libraries(fm2_keygen PRIVATE core_interface fm2_warnings fm2_dev fm2_netio fm2_verify)
   add_executable(fm2_devchain dev/fm2_devchain_main.cpp)
   set_target_properties(fm2_devchain PROPERTIES OUTPUT_NAME fm2-devchain)
   target_link_libraries(fm2_devchain PRIVATE core_interface fm2_warnings fm2_dev fm2_netio)
@@ -261,7 +270,7 @@ if(BUILD_FLOWMESH2)
   # The source feeds B3dFinalizedAdapter. Never bitcoin_node (guard rule 3).
   add_executable(fm2_daemon daemon/fm2d_main.cpp)
   set_target_properties(fm2_daemon PROPERTIES OUTPUT_NAME fm2d)
-  target_link_libraries(fm2_daemon PRIVATE core_interface fm2_warnings fm2_dev fm2_netio)
+  target_link_libraries(fm2_daemon PRIVATE core_interface fm2_warnings fm2_dev fm2_netio fm2_verify)
 
   # cli/ (stage 2 step 6, M5-CLI-01): the client's parts (the durable outbox
   # over storage::FileJournal, the pinned TLS client, the reply JSON parser,

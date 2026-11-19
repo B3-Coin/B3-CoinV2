@@ -2,10 +2,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
 #include <common/messages.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <key_io.h>
+#include <modern/mpa.h>
 #include <node/types.h>
 #include <policy/policy.h>
 #include <policy/truc_policy.h>
@@ -467,7 +469,9 @@ static std::vector<RPCArg> FundTxDoc(bool solving_data = true)
     return args;
 }
 
-CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransaction& tx, const std::vector<CRecipient>& recipients, const UniValue& options, CCoinControl& coinControl, bool override_min_fee)
+CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransaction& tx,
+    const std::vector<CRecipient>& recipients, const UniValue& options, CCoinControl& coinControl,
+    bool override_min_fee, const ModernTransactionOptions& modern_options = {})
 {
     // We want to make sure tx.vout is not used now that we are passing outputs as a vector of recipients.
     // This sets us up to remove tx completely in a future PR in favor of passing the inputs directly.
@@ -679,7 +683,7 @@ CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransact
     if (recipients.empty())
         throw JSONRPCError(RPC_INVALID_PARAMETER, "TX must have at least one output");
 
-    auto txr = FundTransaction(wallet, tx, recipients, change_position, lockUnspents, coinControl);
+    auto txr = FundTransaction(wallet, tx, recipients, change_position, lockUnspents, coinControl, modern_options);
     if (!txr) {
         throw JSONRPCError(RPC_WALLET_ERROR, ErrorString(txr).original);
     }
@@ -713,8 +717,8 @@ RPCHelpMan fundrawtransaction()
                 "Note that inputs which were signed may need to be resigned after completion since in/outputs have been added.\n"
                 "The inputs added will not be signed, use signrawtransactionwithkey\n"
                 "or signrawtransactionwithwallet for that.\n"
-                "Transactions carrying Modern Payload Area records are rejected; use a feature-specific\n"
-                "builder because generic funding cannot safely preserve their consensus meaning.\n"
+                "Modern Payload Area records require feature-specific funding. On configured regtest,\n"
+                "this RPC also funds the isolated checkpoint template from createfm2regtestcheckpoint.\n"
                 "All existing inputs must either have their previous output transaction be in the wallet\n"
                 "or be in the UTXO set. Solving data must be provided for non-wallet inputs.\n"
                 "Note that all inputs selected must be of standard form and P2SH scripts must be\n"
@@ -811,9 +815,18 @@ RPCHelpMan fundrawtransaction()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
     if (!tx.mpa.empty()) {
-        throw JSONRPCError(
-            RPC_INVALID_PARAMETER,
-            "fundrawtransaction does not support transactions with Modern Payload Area records");
+        const auto& consensus{Params().GetConsensus()};
+        const bool checkpoint_template{
+            Params().GetChainType() == ChainType::REGTEST &&
+            consensus.fm2_regtest_vault && consensus.fm2_regtest_checkpoint_authority &&
+            tx.mpa.size() == 1 && modern::IsFm2RegtestCheckpoint(tx.mpa.front()) &&
+            !tx.mpa.front().payload.empty() && tx.vin.empty() && tx.vout.size() == 1 &&
+            tx.vout.front().nValue == 0 && tx.vout.front().scriptPubKey == (CScript{} << OP_RETURN)};
+        if (!checkpoint_template) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "fundrawtransaction does not support transactions with Modern Payload Area records");
+        }
     }
     UniValue options = request.params[1];
     std::vector<std::pair<CTxDestination, CAmount>> destinations;
@@ -833,7 +846,8 @@ RPCHelpMan fundrawtransaction()
     // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
     // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
     tx.vout.clear();
-    auto txr = FundTransaction(*pwallet, tx, recipients, options, coin_control, /*override_min_fee=*/true);
+    const ModernTransactionOptions modern_options{.mpa = std::move(tx.mpa)};
+    auto txr = FundTransaction(*pwallet, tx, recipients, options, coin_control, /*override_min_fee=*/true, modern_options);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("hex", EncodeHexTx(*txr.tx));

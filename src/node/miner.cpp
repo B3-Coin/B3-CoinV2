@@ -23,6 +23,7 @@
 #include <modern/fn_genesis_validation.h>
 #include <modern/fn_pod.h>
 #include <modern/finality_certificate.h>
+#include <modern/mpa.h>
 #include <modern/payload_root.h>
 #include <modern/pos_v1.h>
 #include <node/bridge_state.h>
@@ -852,6 +853,12 @@ bool BlockAssembler::TestChunkTransactions(
         }
         for (const auto& entry : txs) {
             candidate.vtx.push_back(entry.get().GetSharedTx());
+        }
+        if (chainparams.GetConsensus().fm2_regtest_checkpoint_authority &&
+            std::count_if(candidate.vtx.begin(), candidate.vtx.end(), [](const CTransactionRef& tx) {
+                return std::any_of(tx->mpa.begin(), tx->mpa.end(), modern::IsFm2RegtestCheckpoint);
+            }) > 1) {
+            return false;
         }
         uint256 candidate_id;
         candidate_id.begin()[0] = 1; // scratch identity; never persisted

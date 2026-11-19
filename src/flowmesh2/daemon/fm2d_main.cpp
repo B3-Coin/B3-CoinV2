@@ -14,9 +14,11 @@
 #include <flowmesh2/netio/genesis_doc.h>
 #include <flowmesh2/seat/seat_node.h>
 #include <flowmesh2/storage/file_journal.h>
+#include <flowmesh2/verify/regtest_checkpoint.h>
 #include <key.h>
 #include <logging.h>
 #include <random.h>
+#include <sync.h>
 #include <univalue.h>
 #include <util/fs.h>
 #include <util/signalinterrupt.h>
@@ -28,9 +30,13 @@
 
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -46,7 +52,9 @@
  * seat serves the HTTPS + SSE API itself (N-R11 deferred, O-104).
  *
  *   fm2d --datadir <dir> --genesis <genesis.json> --seat <index> --keys <dir>
- *        --devchain <file> [--dev-finality-depth <blocks>] [--listen <ip>] [--mesh-port <port>]
+ *        (--devchain <file> [--dev-finality-depth <blocks>] |
+ *         --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>] [--b3-checkpoint-out <file>])
+ *        [--listen <ip>] [--mesh-port <port>]
  *        [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms 1000]
  *        [--log console|file|both]
  *
@@ -55,12 +63,12 @@
  * <keys>/transport.key (secp256k1) are this seat's; the SIGNER and COMMIT
  * file journals live in <datadir>/signer and <datadir>/commit (created on
  * the first start, recovered afterwards: logs rebuilt, state restored, the
- * agreement resumes its durable view state); the dev chain file is replayed
- * into the finalized adapter and then tailed; the TCP mesh binds; the HTTPS
+ * agreement resumes its durable view state); the chain adapter follows the
+ * configured feed; the TCP mesh binds; the HTTPS
  * API binds with a self-signed certificate written to <datadir>; then
  * <datadir>/fm2d.ready names the ports and the fingerprint.
  *
- * The sealing thread loops every millisecond: new dev chain blocks, mesh
+ * The sealing thread loops every millisecond: new chain blocks, mesh
  * frames to the node, the agreement's timer, decisions completed, the
  * leader's proposal when there is work (pending actions, new facts) or the
  * heartbeat is due, the API pumped. SIGINT/SIGTERM stop it; the API and the
@@ -83,7 +91,7 @@ int Usage(std::string_view problem)
     std::cerr << "fm2d: " << problem << "\n"
               << "usage: fm2d --datadir <dir> --genesis <genesis.json> --seat <i> --keys <dir>\n"
               << "            (--devchain <file> [--dev-finality-depth <blocks>] |\n"
-              << "             --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>])\n"
+              << "             --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>] [--b3-checkpoint-out <file>])\n"
               << "            [--listen <ip>] [--mesh-port <port>] [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms <ms>] [--log console|file|both]\n";
     return 2;
 }
@@ -126,10 +134,150 @@ bool DirHasFiles(const fs::path& dir)
     return !ec && it != fs::directory_iterator{};
 }
 
-//! The node's events into the log.
+bool WriteCheckpoint(const fs::path& path, const std::string& payload)
+{
+    // The witness exposes every account leaf. Create a private temporary file
+    // in the destination directory, then publish the complete document.
+    std::string temporary{fs::PathToString(path) + ".tmp.XXXXXX"};
+    const int fd{::mkstemp(temporary.data())};
+    if (fd < 0) return false;
+    FILE* file{::fdopen(fd, "wb")};
+    bool written{false};
+    if (file != nullptr) {
+        written = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
+        written = std::fclose(file) == 0 && written;
+    } else {
+        ::close(fd);
+    }
+    const fs::path tmp{fs::PathFromString(temporary)};
+    std::error_code error;
+    if (written) {
+        fs::rename(tmp, path, error);
+        if (!error) return true;
+    }
+    fs::remove(tmp, error);
+    return false;
+}
+
+//! One optional worker. The seat hands it at most one pending durable view.
+class CheckpointExporter
+{
+public:
+    CheckpointExporter(fs::path path, std::vector<SeatRegistration> registrations, const uint256& vault, const uint256& authority)
+        : m_path{std::move(path)}, m_registrations{std::move(registrations)}, m_vault{vault}, m_authority{authority}
+    {
+        m_worker = std::thread{[this] { Run(); }};
+    }
+
+    ~CheckpointExporter() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        {
+            LOCK(m_mutex);
+            m_stopping = true;
+        }
+        m_wakeup.notify_one();
+        m_worker.join();
+    }
+
+    void Publish(std::shared_ptr<const read::SlotView> view) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        const SlotHeaderV2& header{view->Header()};
+        if (header.anchor.height == 0 || header.anchor.height == std::numeric_limits<uint32_t>::max() ||
+            header.facts_to != FactCursor{header.anchor.height + 1, 0}) return;
+        {
+            LOCK(m_mutex);
+            // Keep only the latest eligible view. Release the displaced view outside the lock.
+            view.swap(m_pending);
+        }
+        m_wakeup.notify_one();
+    }
+
+private:
+    std::shared_ptr<const read::SlotView> TakeView() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        WAIT_LOCK(m_mutex, lock);
+        while (!m_stopping && !m_pending) m_wakeup.wait(lock);
+        return std::move(m_pending);
+    }
+
+    void Run() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        util::ThreadRename("fm2d-checkpoint");
+        uint32_t published_anchor{0};
+        uint256 published_state;
+        std::string last_error;
+        while (const std::shared_ptr<const read::SlotView> view{TakeView()}) {
+            const SlotHeaderV2& header{view->Header()};
+            if (header.anchor.height < published_anchor ||
+                (header.anchor.height == published_anchor && header.state_root == published_state)) continue;
+            const Result<void> exported{Export(*view)};
+            if (!exported.has_value()) {
+                if (last_error != exported.error().detail) {
+                    last_error = exported.error().detail;
+                    LogWarning("fm2d checkpoint export: %s", last_error);
+                }
+                continue;
+            }
+            last_error.clear();
+            published_anchor = header.anchor.height;
+            published_state = header.state_root;
+        }
+    }
+
+    Result<void> Export(const read::SlotView& view) const
+    {
+        if (view.AccountCount() > verify::REGTEST_CHECKPOINT_MAX_ACCOUNTS) {
+            return Error{ErrorCode::OVERSIZE, "too many accounts for the regtest checkpoint witness"};
+        }
+        const std::span<const AccountLeafV0> leaves{view.AccountLeaves()};
+        const verify::RegtestCheckpoint checkpoint{
+            .sequence = 1,
+            .parent = uint256{},
+            .header = view.Header(),
+            .certificate = view.Certificate(),
+            .roots = view.Roots(),
+            .registrations = m_registrations,
+            .accounts = {leaves.begin(), leaves.end()},
+        };
+        const Result<Atoms> liability{verify::VerifyRegtestCheckpoint(checkpoint, m_vault, m_authority)};
+        if (!liability.has_value()) return liability.error();
+        const std::vector<unsigned char> proof{checkpoint.Encode()};
+        if (proof.empty()) return Error{ErrorCode::OVERSIZE, "regtest checkpoint witness exceeds the wire limit"};
+
+        UniValue artifact{UniValue::VOBJ};
+        artifact.pushKV("slot_height", UniValue{view.Header().height});
+        artifact.pushKV("header_hash", UniValue{view.HeaderHash().GetHex()});
+        artifact.pushKV("anchor_height", UniValue{static_cast<uint64_t>(view.Header().anchor.height)});
+        artifact.pushKV("anchor_hash", UniValue{view.Header().anchor.hash.GetHex()});
+        artifact.pushKV("facts_height", UniValue{static_cast<uint64_t>(view.Header().facts_to.height)});
+        artifact.pushKV("liability_atoms", UniValue{*liability});
+        artifact.pushKV("proof", UniValue{netio::ToHex(proof)});
+        if (!WriteCheckpoint(m_path, artifact.write() + "\n")) {
+            return Error{ErrorCode::STORAGE_FATAL, "could not publish the regtest checkpoint file"};
+        }
+        return Ok();
+    }
+
+    const fs::path m_path;
+    const std::vector<SeatRegistration> m_registrations;
+    const uint256 m_vault;
+    const uint256 m_authority;
+    Mutex m_mutex;
+    std::condition_variable m_wakeup;
+    std::shared_ptr<const read::SlotView> m_pending GUARDED_BY(m_mutex);
+    bool m_stopping GUARDED_BY(m_mutex){false};
+    std::thread m_worker;
+};
+
+//! The node's diagnostic events and optional checkpoint handoff.
 class LogHooks final : public seat::NodeHooks
 {
 public:
+    void ConfigureCheckpoint(fs::path path, std::vector<SeatRegistration> registrations, const uint256& vault, const uint256& authority)
+    {
+        m_checkpoint.emplace(std::move(path), std::move(registrations), vault, authority);
+    }
+
     void Record(std::string_view kind, std::string detail) override
     {
         // A message for another slot is routine while a peer catches up; the rest of the refusals matter.
@@ -144,6 +292,13 @@ public:
     }
     void BeginSlot(uint64_t height) override { LogDebug(BCLog::NET, "fm2d slot.begin %u\n", height); }
     void EndSlot(uint64_t height, std::string_view result) override { LogInfo("fm2d slot %u %s", height, std::string{result}); }
+    void OnSealed(seat::SealedSlot&& sealed) override
+    {
+        if (m_checkpoint) m_checkpoint->Publish(std::move(sealed.view));
+    }
+
+private:
+    std::optional<CheckpointExporter> m_checkpoint;
 };
 
 struct Options {
@@ -157,6 +312,7 @@ struct Options {
     std::optional<uint16_t> b3_rpc_port;
     fs::path b3_cookie;
     std::optional<uint32_t> b3_depth;
+    fs::path b3_checkpoint_out;
     std::string listen{"127.0.0.1"};
     std::optional<uint16_t> mesh_port;
     std::string api_bind{"127.0.0.1"};
@@ -210,6 +366,9 @@ int main(int argc, char** argv)
             const auto depth{ParseU64(value)};
             if (!depth || *depth > std::numeric_limits<int32_t>::max()) return Usage("bad B3 depth");
             opt.b3_depth = static_cast<uint32_t>(*depth);
+        } else if (arg == "--b3-checkpoint-out") {
+            if (value.empty()) return Usage("empty B3 checkpoint output path");
+            opt.b3_checkpoint_out = fs::PathFromString(value);
         } else if (arg == "--listen") {
             opt.listen = value;
         } else if (arg == "--mesh-port") {
@@ -239,7 +398,7 @@ int main(int argc, char** argv)
     }
     const bool native{opt.b3_rpc_port.has_value()};
     if (native ? (!opt.devchain.empty() || opt.b3_cookie.empty() || opt.dev_finality_depth != 0)
-               : (opt.devchain.empty() || !opt.b3_cookie.empty() || opt.b3_depth.has_value())) {
+               : (opt.devchain.empty() || !opt.b3_cookie.empty() || opt.b3_depth.has_value() || !opt.b3_checkpoint_out.empty())) {
         return Usage("choose a synthetic chain file or the B3 regtest RPC port and cookie");
     }
     std::error_code ec;
@@ -270,6 +429,17 @@ int main(int argc, char** argv)
     if (!profile.has_value()) return Fail("profile", profile.error());
     const Result<SeatSet> seats{doc->SeatSetOf()};
     if (!seats.has_value()) return Fail("seat set", seats.error());
+    LogHooks hooks;
+    if (!opt.b3_checkpoint_out.empty()) {
+        if (seats->Size() < verify::REGTEST_CHECKPOINT_MIN_SEATS || seats->Size() > verify::REGTEST_CHECKPOINT_MAX_SEATS) {
+            return Usage("B3 checkpoint export requires 4 to 32 FlowMesh seats");
+        }
+        Result<std::vector<SeatRegistration>> registrations{doc->SeatRegistrations()};
+        if (!registrations.has_value()) return Fail("checkpoint seat set", registrations.error());
+        const uint256& vault{*doc->b3_regtest_vault};
+        hooks.ConfigureCheckpoint(opt.b3_checkpoint_out, std::move(*registrations), vault,
+                                  verify::RegtestCheckpointAuthority(vault, doc->Domain(), seats->Root()));
+    }
     const Result<state::HeadView> genesis{doc->GenesisHead(*profile, *seats)};
     if (!genesis.has_value()) return Fail("genesis head", genesis.error());
     const AuthorityVersion authority{doc->Authority(*profile, *seats)};
@@ -354,7 +524,6 @@ int main(int argc, char** argv)
     if (!mesh.has_value()) return Fail("mesh", mesh.error());
 
     // The seat.
-    LogHooks hooks;
     seat::SeatNodeConfig config;
     config.profile = *profile;
     config.seat_count = static_cast<uint32_t>(seats->Size());

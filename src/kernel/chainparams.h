@@ -294,6 +294,7 @@ public:
          * can leak into a real network configuration.
          */
         bool flowmesh_test{false};
+        std::optional<uint256> fm2_checkpoint_authority;
         int corridor_length{160};
         //! Corridor pacing (seconds); scaled from the ratified 60 so a
         //! functional test can mine the corridor in real time.

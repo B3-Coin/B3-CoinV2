@@ -94,6 +94,13 @@ inline constexpr uint16_t MPA_TYPE_BRIDGE{CREATION_ACTION_BRIDGE};
 inline constexpr uint16_t MPA_TYPE_FINALITY_CERTIFICATE_V2{CREATION_ACTION_FINALITY_CERTIFICATE_V2};
 inline constexpr uint16_t MPA_TYPE_FRESH_FINALITY_KEY_EVIDENCE{CREATION_ACTION_FRESH_FINALITY_KEY_EVIDENCE};
 inline constexpr uint16_t MPA_VERSION_V1{1};
+inline constexpr uint16_t FM2_REGTEST_CHECKPOINT_VERSION{2};
+
+inline bool IsFm2RegtestCheckpoint(const CMpaRecord& record)
+{
+    return record.payload_type == MPA_TYPE_FLOWMESH_CHECKPOINT &&
+           record.payload_version == FM2_REGTEST_CHECKPOINT_VERSION;
+}
 
 enum class PayloadTypeStatus { UNKNOWN, INACTIVE, ACTIVE };
 
@@ -103,6 +110,12 @@ inline PayloadTypeStatus GetPayloadTypeStatus(const uint16_t type, const uint16_
                                               const Consensus::Params& params,
                                               const std::optional<int> height = std::nullopt)
 {
+    if (type == MPA_TYPE_FLOWMESH_CHECKPOINT && version == FM2_REGTEST_CHECKPOINT_VERSION) {
+        return height && params.fm2_regtest_vault && params.fm2_regtest_checkpoint_authority &&
+                       Consensus::FlowMeshRulesActive(*height, params)
+                   ? PayloadTypeStatus::ACTIVE
+                   : PayloadTypeStatus::INACTIVE;
+    }
     if (version != MPA_VERSION_V1) return PayloadTypeStatus::UNKNOWN;
     switch (type) {
     case CREATION_ACTION_FN_CLAIM:
@@ -250,7 +263,14 @@ inline bool CheckTransactionMpa(const CTransaction& tx, const Consensus::Params&
         case PayloadTypeStatus::ACTIVE:
             break;
         }
-        if (!PayloadSizeAllowed(rec.payload_type, rec.payload.size())) {
+        if (IsFm2RegtestCheckpoint(rec)) {
+            // This witness is verified against the active parent by B3's
+            // regtest checkpoint validator. It cannot carry other MPA effects.
+            if (tx.mpa.size() != 1 || rec.payload.empty()) {
+                error = "mpa-invalid-fm2-regtest-checkpoint-carrier";
+                return false;
+            }
+        } else if (!PayloadSizeAllowed(rec.payload_type, rec.payload.size())) {
             error = "mpa-bad-record-size";
             return false;
         }
@@ -294,6 +314,7 @@ inline bool CheckTransactionMpa(const CTransaction& tx, const Consensus::Params&
         // chain-index work. Type 8's exact bitmap width/high bits are checked
         // later against the anchored active-seat count.
         if (rec.payload_type == MPA_TYPE_FLOWMESH_CHECKPOINT &&
+            rec.payload_version == MPA_VERSION_V1 &&
             !DecodeFlowMeshCheckpointEnvelopeV1(rec.payload)) {
             error = "mpa-malformed-flowmesh-checkpoint";
             return false;

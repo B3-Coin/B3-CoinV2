@@ -40,6 +40,10 @@
 #include <modern/finality_certificate.h>
 #include <modern/fm2_regtest_vault.h>
 #include <modern/fn_pod.h>
+#ifdef B3_REGTEST_SETTLEMENT
+#include <modern/mpa.h>
+#include <node/fm2_regtest_checkpoint.h>
+#endif
 #include <modern/pos_v1.h>
 #include <modern/withdrawal_tree.h>
 #include <modern/withdrawal_v2.h>
@@ -7794,6 +7798,81 @@ static RPCHelpMan getfm2regtestvault()
     };
 }
 
+#ifdef B3_REGTEST_SETTLEMENT
+static void RequireFm2RegtestCheckpoint(const ChainstateManager& chainman)
+{
+    (void)RequireFm2RegtestVault(chainman);
+    if (!chainman.GetConsensus().fm2_regtest_checkpoint_authority) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Configure the isolated regtest checkpoint authority with -b3fm2checkpointauth");
+    }
+}
+
+static RPCHelpMan createfm2regtestcheckpoint()
+{
+    return RPCHelpMan{
+        "createfm2regtestcheckpoint",
+        "Wrap an isolated regtest settlement witness in an unsigned B3 transaction. The wallet funds and signs it.\n",
+        {{"proof", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Encoded FlowMesh V2 settlement witness"}},
+        RPCResult{RPCResult::Type::STR_HEX, "", "Unsigned and unfunded B3 transaction"},
+        RPCExamples{HelpExampleCli("createfm2regtestcheckpoint", "\"<proof-hex>\"")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            RequireFm2RegtestCheckpoint(chainman);
+            const auto& hex{request.params[0].get_str()};
+            if (hex.empty() || hex.size() > 2 * MAX_PAYLOAD_RECORD_SIZE || !IsHex(hex)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a nonempty hex checkpoint witness within the MPA size limit");
+            }
+            CMutableTransaction tx;
+            tx.vout.emplace_back(0, CScript{} << OP_RETURN);
+            tx.mpa.push_back(CMpaRecord{modern::MPA_TYPE_FLOWMESH_CHECKPOINT, modern::FM2_REGTEST_CHECKPOINT_VERSION, ParseHex(hex)});
+            return EncodeHexTx(CTransaction{tx});
+        },
+    };
+}
+
+static RPCHelpMan getfm2regtestcheckpoint()
+{
+    return RPCHelpMan{
+        "getfm2regtestcheckpoint",
+        "Read the latest connected VaultV2 settlement checkpoint on the isolated B3 regtest chain.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "Latest checkpoint, or null if none",
+                  {
+                      {RPCResult::Type::STR_HEX, "id", "Checkpoint ID"},
+                      {RPCResult::Type::NUM, "sequence", "Checkpoint sequence"},
+                      {RPCResult::Type::NUM, "slot", "Certified FlowMesh slot"},
+                      {RPCResult::Type::NUM, "height", "B3 height that recorded the checkpoint"},
+                      {RPCResult::Type::STR_HEX, "blockhash", "B3 block that recorded the checkpoint"},
+                      {RPCResult::Type::NUM, "liabilities", "Native B3 liabilities in atoms"},
+                  }, /*skip_type_check=*/true},
+        RPCExamples{HelpExampleCli("getfm2regtestcheckpoint", "")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            RequireFm2RegtestCheckpoint(chainman);
+            LOCK(cs_main);
+            auto& chainstate{chainman.ActiveChainstate()};
+            const auto* tip{chainstate.m_chain.Tip()};
+            if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "Active chain is unavailable");
+            auto& index{chainstate.Fm2RegtestCheckpoints()};
+            std::string error;
+            if (!index.Sync(chainstate.m_chain, chainman.m_blockman, chainman.GetConsensus(), *tip, error)) {
+                throw JSONRPCError(RPC_MISC_ERROR, error);
+            }
+            const auto head{index.Head()};
+            if (!head) return UniValue::VNULL;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("id", head->id.GetHex());
+            result.pushKV("sequence", head->sequence);
+            result.pushKV("slot", head->slot);
+            result.pushKV("height", head->height);
+            result.pushKV("blockhash", head->blockhash.GetHex());
+            result.pushKV("liabilities", head->liabilities);
+            return result;
+        },
+    };
+}
+#endif
+
 void RegisterBlockchainRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
@@ -7824,6 +7903,10 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &getfinalitystatus},
         {"blockchain", &getfm2regtestchain},
         {"blockchain", &getfm2regtestvault},
+#ifdef B3_REGTEST_SETTLEMENT
+        {"blockchain", &createfm2regtestcheckpoint},
+        {"blockchain", &getfm2regtestcheckpoint},
+#endif
         {"blockchain", &getfinalityset},
         {"blockchain", &getassetstate},
         {"blockchain", &getbridgeinfo},

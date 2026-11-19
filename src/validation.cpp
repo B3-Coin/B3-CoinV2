@@ -51,6 +51,7 @@
 #include <node/finality_fresh_key_index.h>
 #include <node/flowmesh_vault_index.h>
 #include <node/flowmesh_checkpoint_index.h>
+#include <node/fm2_regtest_checkpoint.h>
 #include <node/fn_seat_index.h>
 #include <node/finality_signature.h>
 #include <node/finality_tracker.h>
@@ -347,6 +348,41 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
 static bool HasStaleFnPodSlot(const CTransaction& tx,
                              std::optional<uint32_t> issued_before);
 
+#ifdef B3_REGTEST_SETTLEMENT
+static bool HasRegtestCheckpoint(const CTransaction& tx)
+{
+    return node::FindFm2RegtestCheckpoint(tx) != nullptr;
+}
+
+static node::Fm2CheckpointResult CheckRegtestCheckpointAtParent(
+    Chainstate& chainstate, const CMpaRecord& record, const CBlockIndex& parent, std::string& error)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto& params{chainstate.m_chainman.GetConsensus()};
+    const node::BridgeStateIndex* bridge_index{nullptr};
+    if (Consensus::BridgeRulesActive(parent.nHeight, params)) {
+        auto& bridge{chainstate.ModernBridgeState()};
+        if (!bridge.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent)) {
+            error = "B3 bridge state for finality replay is unavailable";
+            return node::Fm2CheckpointResult::UNAVAILABLE;
+        }
+        bridge_index = &bridge.Index();
+    }
+    auto& finality{chainstate.ModernFinality()};
+    if (!finality.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent, bridge_index)) {
+        error = "B3 parent finality state is unavailable";
+        return node::Fm2CheckpointResult::UNAVAILABLE;
+    }
+    // Use the pin reconstructible from the candidate's parent. The local
+    // persisted pin can survive removal of the certificate's carrier.
+    auto& checkpoints{chainstate.Fm2RegtestCheckpoints()};
+    if (!checkpoints.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent, error)) {
+        return node::Fm2CheckpointResult::UNAVAILABLE;
+    }
+    return checkpoints.Check(record, parent, params, finality.PinnedCheckpoint(), error);
+}
+#endif
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -405,6 +441,11 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // direction. A type-6 transaction is valid only for the branch's
         // current next slot; remove a stale declaration and its descendants.
         if (HasStaleFnPodSlot(tx, fn_pod_issued)) return true;
+#ifdef B3_REGTEST_SETTLEMENT
+        // The checkpoint parent or the anchor's certificate may have moved.
+        // Relayers can resubmit immediately against the new tip.
+        if (HasRegtestCheckpoint(tx)) return true;
+#endif
 
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
@@ -1533,10 +1574,19 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // producer reclaim the disintegration in its coinbase.
         ws.m_base_fees -= asset_effects.fn_pod_disintegration;
 
+#ifdef B3_REGTEST_SETTLEMENT
+        if (const CMpaRecord* record{node::FindFm2RegtestCheckpoint(tx)}) {
+            const CBlockIndex* parent{m_active_chainstate.m_chain.Tip()};
+            std::string error;
+            if (!parent || CheckRegtestCheckpointAtParent(m_active_chainstate, *record, *parent, error) != node::Fm2CheckpointResult::OK) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-fm2-regtest-checkpoint", error);
+            }
+        }
+#endif
         const bool has_flowmesh_record{std::any_of(
             tx.mpa.begin(), tx.mpa.end(), [](const CMpaRecord& record) {
-                return record.payload_type ==
-                           modern::MPA_TYPE_FLOWMESH_CHECKPOINT ||
+                return (record.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT &&
+                        record.payload_version == modern::MPA_VERSION_V1) ||
                        record.payload_type ==
                            modern::MPA_TYPE_FLOWMESH_VAULT_PROOF;
             })};
@@ -2661,6 +2711,15 @@ Chainstate::Chainstate(
       setBlockIndexCandidates(node::CBlockIndexWorkComparator{&chainman.GetConsensus()}) {}
 
 Chainstate::~Chainstate() = default;
+
+#ifdef B3_REGTEST_SETTLEMENT
+node::Fm2RegtestCheckpointIndex& Chainstate::Fm2RegtestCheckpoints()
+{
+    AssertLockHeld(cs_main);
+    if (!m_fm2_regtest_checkpoints) m_fm2_regtest_checkpoints = std::make_unique<node::Fm2RegtestCheckpointIndex>();
+    return *m_fm2_regtest_checkpoints;
+}
+#endif
 
 node::StakeTracker& Chainstate::ModernStakeTracker()
 {
@@ -4097,6 +4156,26 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                                  "bad-flowmesh-checkpoint",
                                  checkpoint_error);
         }
+#ifdef B3_REGTEST_SETTLEMENT
+        if (params.GetConsensus().fm2_regtest_checkpoint_authority) {
+            const CMpaRecord* checkpoint{nullptr};
+            for (const auto& tx : block.vtx) {
+                if (const auto* record{node::FindFm2RegtestCheckpoint(*tx)}) {
+                    if (checkpoint || tx->IsCoinBase() || tx->IsCoinStake()) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-fm2-regtest-checkpoint-carrier");
+                    }
+                    checkpoint = record;
+                }
+            }
+            if (checkpoint) {
+                const auto result{CheckRegtestCheckpointAtParent(*this, *checkpoint, *pindex->pprev, checkpoint_error)};
+                if (result == node::Fm2CheckpointResult::UNAVAILABLE) return state.Error(checkpoint_error);
+                if (result != node::Fm2CheckpointResult::OK) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-fm2-regtest-checkpoint", checkpoint_error);
+                }
+            }
+        }
+#endif
     }
 
     // Enforce BIP68 (sequence locks)
@@ -5242,6 +5321,17 @@ bool Chainstate::ConnectTip(
                  Ticks<MillisecondsDouble>(time_3 - time_2),
                  Ticks<SecondsDouble>(m_chainman.time_connect_total),
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
+#ifdef B3_REGTEST_SETTLEMENT
+        if (const auto& consensus{m_chainman.GetConsensus()};
+            consensus.fm2_regtest_checkpoint_authority && Consensus::FlowMeshVaultPreparationRulesActive(pindexNew->nHeight, consensus)) {
+            auto& checkpoints{Fm2RegtestCheckpoints()};
+            std::string error;
+            if (!checkpoints.Sync(m_chain, m_blockman, consensus, *Assert(pindexNew->pprev), error) ||
+                !checkpoints.Append(*block_to_connect, *pindexNew, consensus, error)) {
+                return state.Error(error);
+            }
+        }
+#endif
         view.Flush(/*reallocate_cache=*/false); // No need to reallocate since it only has capacity for 1 block
     }
     // Keep the modern-PoS stake registry in step with the connected block
@@ -5312,6 +5402,17 @@ bool Chainstate::ConnectTip(
     if (m_mempool) {
         m_mempool->removeForBlock(block_to_connect->vtx, pindexNew->nHeight);
         disconnectpool.removeForBlock(block_to_connect->vtx);
+#ifdef B3_REGTEST_SETTLEMENT
+        if (m_chainman.GetConsensus().fm2_regtest_checkpoint_authority &&
+            std::any_of(block_to_connect->vtx.begin(), block_to_connect->vtx.end(),
+                        [](const CTransactionRef& tx) { return HasRegtestCheckpoint(*tx); })) {
+            for (const auto& entry : m_mempool->infoAll()) {
+                if (entry.tx && m_mempool->GetEntry(entry.tx->GetHash()) && HasRegtestCheckpoint(*entry.tx)) {
+                    m_mempool->removeRecursive(*entry.tx, MemPoolRemovalReason::REORG);
+                }
+            }
+        }
+#endif
 
         // A confirmed PoD advances the branch-local lifetime counter. Any
         // competing type-6 transaction that named the old next slot is now
@@ -7754,6 +7855,15 @@ bool Chainstate::LoadChainTip()
     }
     const auto mutation{m_chainman.ObserveChainMutation(kernel::ChainMutationKind::LOAD_TIP)};
     m_chain.SetTip(*pindex);
+#ifdef B3_REGTEST_SETTLEMENT
+    if (const auto& consensus{m_chainman.GetConsensus()}; consensus.fm2_regtest_checkpoint_authority) {
+        std::string error;
+        if (!Fm2RegtestCheckpoints().Sync(m_chain, m_blockman, consensus, *pindex, error)) {
+            LogError("Cannot load the regtest checkpoint index: %s\n", error);
+            return false;
+        }
+    }
+#endif
     m_chainman.UpdateIBDStatus();
     tip = m_chain.Tip();
 

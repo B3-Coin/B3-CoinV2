@@ -635,7 +635,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     // the H1/H2 chain-health knobs (finality dependency section 5): like
     // -b3bridgepins they only ever apply to the FlowMesh regtest.
     for (const char* knob : {"-b3freshlineageheight", "-b3freshmaxepochextension", "-b3freshkeyheight",
-                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint"}) {
+                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth"}) {
         if (args.IsArgSet(knob) &&
             !(args.GetBoolArg("-b3modernregtest", false) &&
               args.GetBoolArg("-b3flowmeshtest", false))) {
@@ -653,6 +653,17 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     if (args.GetBoolArg("-b3modernregtest", false)) {
         CChainParams::B3ModernRegTestOptions b3{};
         b3.flowmesh_test = args.GetBoolArg("-b3flowmeshtest", false);
+#ifdef B3_REGTEST_SETTLEMENT
+        if (const auto authority{args.GetArg("-b3fm2checkpointauth")}) {
+            if (args.GetIntArg("-prune", 0) > 0) {
+                throw std::runtime_error("-b3fm2checkpointauth requires unpruned regtest block storage");
+            }
+            b3.fm2_checkpoint_authority = uint256::FromHex(*authority);
+            if (!b3.fm2_checkpoint_authority || b3.fm2_checkpoint_authority->IsNull()) {
+                throw std::runtime_error("-b3fm2checkpointauth requires a nonzero 32-byte hash");
+            }
+        }
+#endif
         const auto read_int{[&](const char* name, auto& field) {
             if (args.IsArgSet(name)) {
                 const int64_t v{args.GetIntArg(name, field)};
@@ -804,7 +815,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
     // The H1/H2 chain-health knobs too: no other network sets h1 or adds a
     // modern checkpoint through them.
     for (const char* knob : {"-b3freshlineageheight", "-b3freshmaxepochextension", "-b3freshkeyheight",
-                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint"}) {
+                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth"}) {
         if (chain != ChainType::REGTEST && args.IsArgSet(knob)) {
             throw std::runtime_error(strprintf("%s is regtest-only", knob));
         }

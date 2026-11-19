@@ -900,7 +900,8 @@ bool FlowMeshCheckpointIndex::VerifyRecords(
     }
 
     for (const CMpaRecord& mpa : tx.mpa) {
-        if (mpa.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT) {
+        if (mpa.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT &&
+            mpa.payload_version == modern::MPA_VERSION_V1) {
             const auto envelope{
                 modern::DecodeFlowMeshCheckpointEnvelopeV1(mpa.payload)};
             if (!envelope) {

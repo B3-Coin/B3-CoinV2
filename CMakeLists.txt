@@ -126,6 +126,10 @@ option(BUILD_FLOWMESH2 "Build the isolated FlowMesh V2 rebirth outline and its t
 if(BUILD_FLOWMESH2 AND NOT (BUILD_TESTS AND BUILD_FLOWMESH2_FOUNDATION_TESTS))
   message(FATAL_ERROR "BUILD_FLOWMESH2 requires BUILD_TESTS=ON and BUILD_FLOWMESH2_FOUNDATION_TESTS=ON")
 endif()
+option(ENABLE_REGTEST_SETTLEMENT "Enable native regtest checkpoint verification in B3." OFF)
+if(ENABLE_REGTEST_SETTLEMENT AND NOT BUILD_FLOWMESH2)
+  message(FATAL_ERROR "ENABLE_REGTEST_SETTLEMENT requires BUILD_FLOWMESH2=ON")
+endif()
 option(BUILD_TX "Build b3coin-tx executable." ${BUILD_TESTS})
 option(BUILD_UTIL "Build b3coin-util executable." ${BUILD_TESTS})
 

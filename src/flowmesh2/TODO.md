@@ -267,7 +267,7 @@ for M10. ARCHITECTURE.md §0 and §15 describe each.
 | ID | Ms | Status | Skeleton | Slice | Task | Replaces / location | Acceptance (failing-first) | Evidence | Refs |
 |---|---|---|---|---|---|---|---|---|---|
 | MB1-B3D-01 | MB1 | todo | NONE | — | `VaultV2` outputs. The owner-approved native deposit slice for modern regtest landed in Stage 3 step 3. | b3d | CONS-13 checklist | MB1/MB1-B3D-01/ | plan §3.6, D2, OWNER-GATED |
-| MB1-B3D-02 | MB1 | outline | STUB | R4 | `CheckpointV2` MPA record and validation, including conservation | `core/facts` `CheckpointAcceptedFact` codec and `FactId` (R4); b3d | a forged root over the vault is refused | MB1/MB1-B3D-02/ | PLAN-3, OWNER-GATED |
+| MB1-B3D-02 | MB1 | outline | STUB | R4 | `CheckpointV2` MPA record and validation, including conservation. Stage 3 step 4 implements the isolated native-only, zero-effects regtest witness with fixed seats. | `core/facts` `CheckpointAcceptedFact` codec and `FactId` (R4); b3d | a forged root over the vault is refused | MB1/MB1-B3D-02/ | PLAN-3, OWNER-GATED |
 | MB1-B3D-03 | MB1 | todo | NONE | — | Caps, 360-block delay, `PauseV2` | b3d | boundary tests | MB1/MB1-B3D-03/ | PLAN-4, PLAN-6, OWNER-GATED |
 | MB1-B3D-04 | MB1 | todo | NONE | — | `Q_min`, maturity, pacing | b3d | boundary tests | MB1/MB1-B3D-04/ | PLAN-5, D16, OWNER-GATED |
 | MB1-B3D-05 | MB1 | todo | NONE | — | V1 root pin | b3d | V1 checkpoints after P rejected | MB1/MB1-B3D-05/ | PLAN-15, OWNER-GATED |

@@ -206,16 +206,24 @@ Result<GenesisDoc> GenesisDoc::Parse(std::string_view json)
 
 uint256 GenesisDoc::Domain() const { return DomainHash(network, FM_VERSION); }
 
-Result<SeatSet> GenesisDoc::SeatSetOf() const
+Result<std::vector<SeatRegistration>> GenesisDoc::SeatRegistrations() const
 {
     std::vector<SeatRegistration> registrations;
+    registrations.reserve(seats.size());
     for (const GenesisSeat& seat : seats) {
         const std::optional<bls::PublicKey> key{bls::PublicKey::Decode(seat.bls_pubkey)};
         const std::optional<bls::Signature> pop{bls::Signature::Decode(seat.pop)};
         if (!key.has_value() || !pop.has_value()) return Error{ErrorCode::DECODE, GENESIS_HEX};
         registrations.push_back(SeatRegistration{*key, *pop});
     }
-    return SeatSet::FromPoP(registrations);
+    return Ok(std::move(registrations));
+}
+
+Result<SeatSet> GenesisDoc::SeatSetOf() const
+{
+    Result<std::vector<SeatRegistration>> registrations{SeatRegistrations()};
+    if (!registrations.has_value()) return registrations.error();
+    return SeatSet::FromPoP(*registrations);
 }
 
 AuthorityVersion GenesisDoc::Authority(const ProfileParams& profile, const SeatSet& seat_set) const

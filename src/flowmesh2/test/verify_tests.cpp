@@ -31,8 +31,10 @@
 #include <flowmesh2/test/util/state_fixtures.h>
 #include <flowmesh2/test/util/verify_fixtures.h>
 #include <flowmesh2/verify/b3verify.h>
+#include <flowmesh2/verify/regtest_checkpoint.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -520,6 +522,68 @@ BOOST_AUTO_TEST_CASE(expired_proof_passes_and_each_negative_fails)
     forged.used_nonces.pop_back();
     RequireVerifyFailed(verify::VerifyExpired(w, h5, c5, one, forged, state.roots, proof, profile), verify::LEAF_PROOF,
                         "forged leaf");
+}
+
+BOOST_AUTO_TEST_CASE(regtest_checkpoint_binds_full_native_liabilities)
+{
+    AccountLeafV0 alice{LeafOf("alice", 0, {1, 2})};
+    alice.balances.push_back(AssetBalance{AssetId::Native(), 700, 300});
+    AccountLeafV0 bob{LeafOf("bob", 0, {})};
+    bob.balances.push_back(AssetBalance{AssetId::Native(), 25, 0});
+    SyntheticState state{{alice, bob}};
+    const Atoms liability{1'025};
+    const std::array<uint256, 1> totals{TotalsLeafV0{AssetId::Native(), AssetTotals{.deposits = liability}}.LeafValue()};
+    state.roots.totals = MerkleRoot(totals);
+
+    const SeatSet seats{TestSeats(FOUR)};
+    SlotHeaderV2 header{SyntheticHeader(seats, 6, state.roots)};
+    header.facts_to = FactCursor{header.anchor.height + 1, 0};
+    std::vector<SeatRegistration> registrations;
+    for (const std::string& name : FOUR) {
+        const bls::SecretKey key{BlsKeyFromLabel(SeatLabel(name))};
+        registrations.push_back(SeatRegistration{key.GetPublicKey(), key.SignPoP()});
+    }
+    const verify::RegtestCheckpoint checkpoint{1, {}, header, SignCertificate(header, FOUR, {0, 1, 2}),
+                                               state.roots, registrations, state.leaves};
+    const uint256 vault{LabelHash("fm2/test/native/vault")};
+    const uint256 authority{verify::RegtestCheckpointAuthority(vault, header.domain, seats.Root())};
+    const std::vector<unsigned char> bytes{checkpoint.Encode()};
+    const auto decoded{verify::RegtestCheckpoint::Decode(bytes)};
+    RequireOk(decoded, "decode native checkpoint");
+    BOOST_CHECK(decoded->Encode() == bytes);
+    BOOST_CHECK(decoded->Id() == checkpoint.Id());
+    const auto proven{verify::VerifyRegtestCheckpoint(*decoded, vault, authority)};
+    RequireOk(proven, "verify native checkpoint");
+    BOOST_CHECK_EQUAL(*proven, liability);
+
+    verify::RegtestCheckpoint alternate{checkpoint};
+    alternate.certificate = SignCertificate(header, FOUR, {1, 2, 3});
+    BOOST_CHECK(alternate.Id() == checkpoint.Id());
+    RequireOk(verify::VerifyRegtestCheckpoint(alternate, vault, authority), "alternate quorum, same checkpoint");
+    std::vector<unsigned char> trailing{bytes};
+    trailing.push_back(0);
+    BOOST_CHECK(!verify::RegtestCheckpoint::Decode(trailing).has_value());
+
+    verify::RegtestCheckpoint inflated{checkpoint};
+    inflated.accounts.front().balances.front().available += 10;
+    BOOST_CHECK(!verify::VerifyRegtestCheckpoint(inflated, vault, authority).has_value());
+    const SyntheticState inflated_state{inflated.accounts};
+    inflated.roots.accounts = inflated_state.roots.accounts;
+    inflated.header.state_root = inflated.roots.Root();
+    inflated.certificate = SignCertificate(inflated.header, FOUR, {0, 1, 2});
+    // A genuine quorum certificate over inflated leaves still fails against the signed totals component.
+    RequireFailure(verify::VerifyRegtestCheckpoint(inflated, vault, authority), ErrorCode::VERIFY_FAILED,
+                   "checkpoint totals differ from native liabilities with zero effects", "account sum differs from certified totals");
+
+    BOOST_CHECK(!verify::VerifyRegtestCheckpoint(checkpoint, LabelHash("fm2/test/native/other-vault"), authority).has_value());
+    verify::RegtestCheckpoint duplicated{checkpoint};
+    duplicated.accounts.insert(duplicated.accounts.begin(), duplicated.accounts.back());
+    BOOST_CHECK(!verify::VerifyRegtestCheckpoint(duplicated, vault, authority).has_value());
+
+    verify::RegtestCheckpoint pending{checkpoint};
+    pending.header.facts_to = FactCursor{header.anchor.height, 1};
+    pending.certificate = SignCertificate(pending.header, FOUR, {0, 1, 2});
+    BOOST_CHECK(!verify::VerifyRegtestCheckpoint(pending, vault, authority).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(stubs_never_succeed)

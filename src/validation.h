@@ -68,6 +68,7 @@ class StakeTracker;
 class FinalityBindingTracker;
 class FnSeatTracker;
 class FlowMeshCheckpointTracker;
+class Fm2RegtestCheckpointIndex;
 class FlowMeshVaultTracker;
 class BridgeStateTracker;
 class FinalityTracker;
@@ -611,6 +612,7 @@ protected:
     std::unique_ptr<node::FnSeatTracker> m_fn_seats GUARDED_BY(::cs_main);
     //! Lazily created A3+ FlowMesh checkpoint/effect-nullifier tracker.
     std::unique_ptr<node::FlowMeshCheckpointTracker> m_flowmesh_checkpoints GUARDED_BY(::cs_main);
+    std::unique_ptr<node::Fm2RegtestCheckpointIndex> m_fm2_regtest_checkpoints GUARDED_BY(::cs_main);
     //! Lazily created A3+ DEX_VAULT history; see ModernFlowMeshVaults().
     std::unique_ptr<node::FlowMeshVaultTracker> m_flowmesh_vaults GUARDED_BY(::cs_main);
     //! Lazily created, replayable type-10 bridge light-client/nullifier state.
@@ -648,6 +650,7 @@ public:
     node::FnSeatTracker& ModernFnSeats() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Derived checkpoint heads, history and effect nullifiers.
     node::FlowMeshCheckpointTracker& ModernFlowMeshCheckpoints() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    node::Fm2RegtestCheckpointIndex& Fm2RegtestCheckpoints() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Derived, rebuildable DEX_VAULT creation/spend history by anchor.
     node::FlowMeshVaultTracker& ModernFlowMeshVaults() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Derived Ethereum light-client, execution-anchor, mint and withdrawal state.

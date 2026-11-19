@@ -216,7 +216,9 @@ util::Result<CreatedTransactionResult> CreateTransaction(CWallet& wallet, const 
  * Insert additional inputs into the transaction by
  * calling CreateTransaction();
  */
-util::Result<CreatedTransactionResult> FundTransaction(CWallet& wallet, const CMutableTransaction& tx, const std::vector<CRecipient>& recipients, std::optional<unsigned int> change_pos, bool lockUnspents, CCoinControl);
+util::Result<CreatedTransactionResult> FundTransaction(CWallet& wallet, const CMutableTransaction& tx,
+    const std::vector<CRecipient>& recipients, std::optional<unsigned int> change_pos, bool lockUnspents,
+    CCoinControl coin_control, const ModernTransactionOptions& modern_options = {});
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_SPEND_H

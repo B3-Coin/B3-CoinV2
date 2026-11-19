@@ -1085,6 +1085,7 @@ public:
                 throw std::runtime_error("-b3bridgepins requires -b3flowmeshtest");
             }
             if (b3.flowmesh_test) {
+                consensus.fm2_regtest_checkpoint_authority = b3.fm2_checkpoint_authority;
                 // Four deterministic functional-test wallets share the
                 // synthetic historical population. Every right is unique and
                 // raw-byte sorted, exactly like a sealed mainnet manifest.
