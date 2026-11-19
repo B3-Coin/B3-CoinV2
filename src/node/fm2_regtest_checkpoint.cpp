@@ -15,6 +15,7 @@
 #include <util/chaintype.h>
 
 #include <algorithm>
+#include <numeric>
 #include <string_view>
 
 namespace node {
@@ -47,6 +48,16 @@ bool Fm2RegtestCheckpointIndex::Sync(const CChain& chain, const BlockManager& bl
         --height;
     }
     while (!m_checkpoints.empty() && m_checkpoints.back().height > height) m_checkpoints.pop_back();
+    while (!m_paid_order.empty()) {
+        auto& receipt{m_withdrawals.at(m_paid_order.back())};
+        if (receipt.paid->height <= height) break;
+        receipt.paid.reset();
+        m_paid_order.pop_back();
+    }
+    while (!m_effect_order.empty() && m_withdrawals.at(m_effect_order.back()).height > height) {
+        m_withdrawals.erase(m_effect_order.back());
+        m_effect_order.pop_back();
+    }
     for (++height; height <= target.nHeight; ++height) {
         CBlock block;
         const CBlockIndex& index{*chain[height]};
@@ -79,6 +90,8 @@ bool Fm2RegtestCheckpointIndex::Append(const CBlock& block, const CBlockIndex& i
     const auto treasury{flowmesh2::TreasuryAccount(profile_hash).id};
     CAmount deposits{m_marks.empty() ? 0 : m_marks.back().deposits};
     std::optional<Fm2RegtestCheckpointHead> checkpoint;
+    std::vector<flowmesh2::NativeWithdrawalEffect> new_effects;
+    std::map<uint256, Fm2RegtestPaidWithdrawal> payouts;
     for (const auto& tx : block.vtx) {
         for (const auto& output : tx->vout) {
             const auto deposit{modern::RecognizeFm2RegtestDeposit(output, index.nHeight, params)};
@@ -88,6 +101,16 @@ bool Fm2RegtestCheckpointIndex::Append(const CBlock& block, const CBlockIndex& i
                 return false;
             }
             deposits += deposit->amount;
+        }
+        if (const auto* record{modern::FindFm2RegtestPayout(*tx)}) {
+            const auto claim{modern::DecodeFm2RegtestPayout(*record)};
+            const auto receipt{claim ? FindWithdrawal(claim->withdrawal) : std::nullopt};
+            if (!receipt || receipt->checkpoint != claim->checkpoint ||
+                !payouts.emplace(claim->withdrawal, Fm2RegtestPaidWithdrawal{
+                    tx->GetHash().ToUint256(), index.nHeight, index.GetBlockHash()}).second) {
+                error = "stored payout does not name an unpaid withdrawal";
+                return false;
+            }
         }
         if (const auto* record{FindFm2RegtestCheckpoint(*tx)}) {
             // Blocks passed consensus before indexing. Recheck the fixed
@@ -105,13 +128,37 @@ bool Fm2RegtestCheckpointIndex::Append(const CBlock& block, const CBlockIndex& i
                 error = "stored checkpoint anchor is outside its parent chain";
                 return false;
             }
+            if (!MatchesWithdrawalPrefix(proof->withdrawals)) {
+                error = "stored checkpoint rewrites earlier withdrawals";
+                return false;
+            }
+            const auto effects{std::accumulate(proof->withdrawals.begin(), proof->withdrawals.end(), CAmount{0},
+                [](CAmount sum, const auto& effect) { return sum + effect.amount; })};
+            const CAmount backed{DepositsThrough(static_cast<int>(anchor.height), params)};
+            if (effects > backed) {
+                error = "stored checkpoint effects exceed VaultV2 deposits";
+                return false;
+            }
             checkpoint.emplace(Fm2RegtestCheckpointHead{
                 proof->Id(), proof->sequence, proof->header.height, anchor.height,
-                index.nHeight, index.GetBlockHash(), DepositsThrough(static_cast<int>(anchor.height), params)});
+                index.nHeight, index.GetBlockHash(), backed - effects});
+            new_effects.assign(proof->withdrawals.begin() + m_effect_order.size(), proof->withdrawals.end());
         }
     }
     m_marks.push_back({index.GetBlockHash(), deposits});
-    if (checkpoint) m_checkpoints.push_back(*checkpoint);
+    if (checkpoint) {
+        for (auto& effect : new_effects) {
+            m_effect_order.push_back(effect.id);
+            m_withdrawals.emplace(effect.id, Fm2RegtestWithdrawalReceipt{
+                checkpoint->id, index.nHeight, index.GetBlockHash(), checkpoint->anchor_height,
+                effect.amount, std::move(effect.script), std::nullopt});
+        }
+        m_checkpoints.push_back(*checkpoint);
+    }
+    for (const auto& [id, paid] : payouts) {
+        m_withdrawals.at(id).paid = paid;
+        m_paid_order.push_back(id);
+    }
     return true;
 }
 
@@ -120,6 +167,33 @@ std::optional<Fm2RegtestCheckpointHead> Fm2RegtestCheckpointIndex::Head() const
     AssertLockHeld(cs_main);
     if (m_checkpoints.empty()) return std::nullopt;
     return m_checkpoints.back();
+}
+
+std::optional<Fm2RegtestWithdrawalReceipt> Fm2RegtestCheckpointIndex::GetWithdrawal(const uint256& id) const
+{
+    AssertLockHeld(cs_main);
+    const auto found{m_withdrawals.find(id)};
+    if (found == m_withdrawals.end()) return std::nullopt;
+    return found->second;
+}
+
+std::optional<Fm2RegtestWithdrawalReceipt> Fm2RegtestCheckpointIndex::FindWithdrawal(const uint256& id) const
+{
+    auto receipt{GetWithdrawal(id)};
+    if (receipt && receipt->paid) return std::nullopt;
+    return receipt;
+}
+
+bool Fm2RegtestCheckpointIndex::MatchesWithdrawalPrefix(std::span<const flowmesh2::NativeWithdrawalEffect> effects) const
+{
+    AssertLockHeld(cs_main);
+    if (effects.size() < m_effect_order.size()) return false;
+    for (size_t i{0}; i < m_effect_order.size(); ++i) {
+        const auto& effect{effects[i]};
+        const auto& accepted{m_withdrawals.at(m_effect_order[i])};
+        if (effect.id != m_effect_order[i] || effect.amount != accepted.amount || effect.script != accepted.script) return false;
+    }
+    return true;
 }
 
 Fm2CheckpointResult Fm2RegtestCheckpointIndex::Check(
@@ -151,10 +225,11 @@ Fm2CheckpointResult Fm2RegtestCheckpointIndex::Check(
     } else if (proof->sequence != 1 || !proof->parent.IsNull()) {
         return reject("first checkpoint requires sequence 1 and an empty parent");
     }
-    const auto liabilities{flowmesh2::verify::VerifyRegtestCheckpoint(*proof, *vault, *params.fm2_regtest_checkpoint_authority)};
-    if (!liabilities.has_value()) return reject(liabilities.error().detail);
-    if (*liabilities != DepositsThrough(index->nHeight, params)) {
-        return reject("checkpoint liabilities must equal the consumed VaultV2 deposits");
+    const auto totals{flowmesh2::verify::VerifyRegtestCheckpoint(*proof, *vault, *params.fm2_regtest_checkpoint_authority)};
+    if (!totals.has_value()) return reject(totals.error().detail);
+    if (!MatchesWithdrawalPrefix(proof->withdrawals)) return reject("checkpoint rewrites earlier withdrawal effects");
+    if (totals->liabilities + totals->effects != DepositsThrough(index->nHeight, params)) {
+        return reject("checkpoint liabilities plus withdrawal effects must equal the consumed VaultV2 deposits");
     }
     return Fm2CheckpointResult::OK;
 }

@@ -35,6 +35,7 @@ const std::vector<Pin> PINNED_OUTCOME_CODES{
     {6, "CANCELLED", false},
     {7, "TRANSFERRED", false},
     {8, "FEES_DISTRIBUTED", false},
+    {9, "WITHDRAWAL_QUEUED", false},
     {64, "REJ_INSUFFICIENT_AVAILABLE", true},
     {65, "REJ_UNKNOWN_MARKET", true},
     {66, "REJ_UNKNOWN_ORDER", true},
@@ -48,6 +49,7 @@ const std::vector<Pin> PINNED_OUTCOME_CODES{
     {74, "REJ_BAD_PARAMS", true},
     {75, "REJ_UNKNOWN_ASSET", true},
     {76, "REJ_NO_RECIPIENT", true},
+    {77, "REJ_WITHDRAWAL_CAP", true},
     {96, "REJ_RESIDUAL_CROSS_UNSUPPORTED", true},
 };
 
@@ -122,7 +124,7 @@ BOOST_AUTO_TEST_CASE(outcome_to_string_total)
     CheckTotal<OutcomeCode>(PINNED_OUTCOME_CODES);
     BOOST_CHECK_EQUAL(std::string{ToString(static_cast<OutcomeCode>(0))}, "UNKNOWN");
     BOOST_CHECK(!IsRejection(static_cast<OutcomeCode>(0)));
-    BOOST_CHECK(!IsKnown(static_cast<OutcomeCode>(77)));
+    BOOST_CHECK(!IsKnown(static_cast<OutcomeCode>(78)));
 }
 
 BOOST_AUTO_TEST_CASE(admission_codes_pinned)

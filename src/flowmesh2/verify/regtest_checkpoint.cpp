@@ -9,10 +9,12 @@
 #include <flowmesh2/verify/b3verify.h>
 #include <hash.h>
 
+#include <algorithm>
 #include <array>
 #include <ios>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -28,7 +30,9 @@ Error Failed(std::string_view detail) { return Error{ErrorCode::VERIFY_FAILED, d
 std::vector<unsigned char> RegtestCheckpoint::Encode() const
 {
     if (registrations.size() < REGTEST_CHECKPOINT_MIN_SEATS || registrations.size() > REGTEST_CHECKPOINT_MAX_SEATS ||
-        accounts.size() > REGTEST_CHECKPOINT_MAX_ACCOUNTS || certificate.bitmap.size() > BitmapBytesFor(REGTEST_CHECKPOINT_MAX_SEATS)) {
+        accounts.size() > REGTEST_CHECKPOINT_MAX_ACCOUNTS || withdrawals.size() > MAX_NATIVE_WITHDRAWAL_EFFECTS ||
+        certificate.bitmap.size() > BitmapBytesFor(REGTEST_CHECKPOINT_MAX_SEATS) ||
+        !std::ranges::all_of(withdrawals, &NativeWithdrawalEffect::IsCanonical)) {
         return std::vector<unsigned char>{};
     }
     std::vector<unsigned char> out;
@@ -43,6 +47,8 @@ std::vector<unsigned char> RegtestCheckpoint::Encode() const
         writer << account.Encode();
         if (out.size() > REGTEST_CHECKPOINT_MAX_BYTES) return std::vector<unsigned char>{};
     }
+    if (!withdrawals.empty()) WriteCappedVector(writer, withdrawals, MAX_NATIVE_WITHDRAWAL_EFFECTS);
+    if (out.size() > REGTEST_CHECKPOINT_MAX_BYTES) return std::vector<unsigned char>{};
     return out;
 }
 
@@ -83,6 +89,10 @@ Result<RegtestCheckpoint> RegtestCheckpoint::Decode(std::span<const unsigned cha
             if (!account.has_value()) throw std::ios_base::failure("malformed checkpoint account leaf");
             checkpoint.accounts.push_back(std::move(*account));
         }
+        if (!reader.empty()) {
+            ReadCappedVector(reader, checkpoint.withdrawals, MAX_NATIVE_WITHDRAWAL_EFFECTS);
+            if (checkpoint.withdrawals.empty()) throw std::ios_base::failure("explicit empty checkpoint withdrawal vector");
+        }
         return checkpoint;
     });
 }
@@ -101,8 +111,8 @@ uint256 RegtestCheckpointAuthority(const uint256& vault_id, const uint256& domai
     return writer.GetSHA256();
 }
 
-Result<Atoms> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const uint256& vault_id,
-                                      const uint256& expected_authority)
+Result<RegtestCheckpointTotals> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const uint256& vault_id,
+                                                       const uint256& expected_authority)
 {
     const SlotHeaderV2& header{checkpoint.header};
     if (checkpoint.sequence == 0 || (checkpoint.sequence == 1) != checkpoint.parent.IsNull() ||
@@ -122,6 +132,7 @@ Result<Atoms> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const
     if (header.profile_hash != ProfileHash(*profile)) return Failed(PROFILE_MISMATCH);
     if (checkpoint.roots.Root() != header.state_root) return Failed("checkpoint state roots differ from the certified header");
     if (checkpoint.accounts.size() > REGTEST_CHECKPOINT_MAX_ACCOUNTS ||
+        checkpoint.withdrawals.size() > MAX_NATIVE_WITHDRAWAL_EFFECTS ||
         checkpoint.registrations.size() < REGTEST_CHECKPOINT_MIN_SEATS ||
         checkpoint.registrations.size() > REGTEST_CHECKPOINT_MAX_SEATS) {
         return Failed("checkpoint witness counts are outside the regtest bounds");
@@ -148,20 +159,31 @@ Result<Atoms> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const
     }
     if (MerkleRoot(leaves) != checkpoint.roots.accounts) return Failed("checkpoint account witness does not match the certified root");
 
-    uint256 totals_root{MerkleRoot({})};
-    if (liability != 0) {
-        const std::array<uint256, 1> totals{
-            TotalsLeafV0{AssetId::Native(), AssetTotals{.deposits = liability}}.LeafValue()};
-        totals_root = MerkleRoot(totals);
+    Atoms effects{0};
+    std::set<uint256> effect_ids;
+    for (const auto& withdrawal : checkpoint.withdrawals) {
+        if (!withdrawal.IsCanonical() || !effect_ids.insert(withdrawal.id).second) {
+            return Failed("checkpoint withdrawal effects are invalid or repeated");
+        }
+        const auto sum{AddAtoms(effects, withdrawal.amount)};
+        if (!sum.has_value()) return sum.error();
+        effects = *sum;
     }
-    if (totals_root != checkpoint.roots.totals) return Failed("checkpoint totals differ from native liabilities with zero effects");
+    const auto deposits{AddAtoms(liability, effects)};
+    if (!deposits.has_value()) return deposits.error();
+    std::vector<uint256> totals;
+    if (*deposits != 0) {
+        totals.push_back(TotalsLeafV0{AssetId::Native(), AssetTotals{.deposits = *deposits, .effects = effects}}.LeafValue());
+    }
+    if (!checkpoint.withdrawals.empty()) totals.push_back(NativeWithdrawalEffectsLeaf(checkpoint.withdrawals));
+    if (MerkleRoot(totals) != checkpoint.roots.totals) return Failed("checkpoint totals differ from native liabilities and withdrawal effects");
 
     const Result<SeatSet> seats{SeatSet::FromPoP(checkpoint.registrations)};
     if (!seats.has_value()) return seats.error();
     if (const Result<void> certificate{VerifyCertificate(header, checkpoint.certificate, *seats)}; !certificate.has_value()) {
         return certificate.error();
     }
-    return Ok(liability);
+    return Ok(RegtestCheckpointTotals{liability, effects});
 }
 
 } // namespace flowmesh2::verify

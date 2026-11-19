@@ -9,6 +9,7 @@
 #include <flowmesh2/core/certificate.h>
 #include <flowmesh2/core/ids.h>
 #include <flowmesh2/core/merkle.h>
+#include <flowmesh2/core/native_withdrawal.h>
 #include <flowmesh2/core/outcome.h>
 #include <flowmesh2/core/result.h>
 #include <flowmesh2/core/slot.h>
@@ -160,13 +161,15 @@ public:
     size_t AccountCount() const { return m_accounts.size(); }
     //! Full ordered account witness for an opt-in native regtest checkpoint.
     std::span<const AccountLeafV0> AccountLeaves() const { return m_accounts; }
+    std::span<const NativeWithdrawalEffect> NativeWithdrawals() const { return m_withdrawals; }
     //! The leaf of `account`, its proof and the roots; nullopt if the state has no such account (v0 has no absence proof).
     std::optional<AccountWitness> Account(const AccountId& account) const;
 
 private:
     SlotView(CertifiedEnvelope envelope, const uint256& header_hash, StateRootsV0 roots, std::vector<OutcomeV2> outcomes,
              MerkleTree outcome_tree, std::vector<AccountLeafV0> accounts, MerkleTree account_tree,
-             std::map<ActionId, uint32_t> actions, std::map<OrderId, std::vector<FillRef>> fills);
+             std::map<ActionId, uint32_t> actions, std::map<OrderId, std::vector<FillRef>> fills,
+             std::vector<NativeWithdrawalEffect> withdrawals);
 
     CertifiedEnvelope m_envelope;
     uint256 m_header_hash;
@@ -177,6 +180,7 @@ private:
     MerkleTree m_account_tree;              //!< REAL-REPLACE M2-LED-02 (v0 tree levels)
     std::map<ActionId, uint32_t> m_actions;
     std::map<OrderId, std::vector<FillRef>> m_fills;
+    std::vector<NativeWithdrawalEffect> m_withdrawals;
 };
 
 } // namespace flowmesh2::read

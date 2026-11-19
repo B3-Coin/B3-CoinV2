@@ -63,6 +63,7 @@ if(BUILD_FLOWMESH2)
     core/ids.cpp
     core/market.cpp
     core/merkle.cpp
+    core/native_withdrawal.cpp
     core/nonce_rule.cpp
     core/outcome.cpp
     core/params.cpp
@@ -189,7 +190,7 @@ if(BUILD_FLOWMESH2)
 
   # Optional regtest B3 validation uses only deterministic types and proofs.
   if(ENABLE_REGTEST_SETTLEMENT)
-    target_sources(bitcoin_node PRIVATE ../node/fm2_regtest_checkpoint.cpp)
+    target_sources(bitcoin_node PRIVATE ../node/fm2_regtest_checkpoint.cpp ../node/fm2_regtest_payout.cpp)
     target_compile_definitions(bitcoin_common PRIVATE B3_REGTEST_SETTLEMENT)
     target_compile_definitions(bitcoin_node PRIVATE B3_REGTEST_SETTLEMENT)
     target_link_libraries(bitcoin_node PRIVATE fm2_verify)

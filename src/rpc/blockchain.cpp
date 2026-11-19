@@ -41,6 +41,7 @@
 #include <modern/fm2_regtest_vault.h>
 #include <modern/fn_pod.h>
 #ifdef B3_REGTEST_SETTLEMENT
+#include <modern/asset_validation.h>
 #include <modern/mpa.h>
 #include <node/fm2_regtest_checkpoint.h>
 #endif
@@ -7871,6 +7872,158 @@ static RPCHelpMan getfm2regtestcheckpoint()
         },
     };
 }
+
+static node::Fm2RegtestCheckpointIndex& Fm2IndexAtTip(Chainstate& chainstate) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto* tip{chainstate.m_chain.Tip()};
+    if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "Active chain is unavailable");
+    auto& index{chainstate.Fm2RegtestCheckpoints()};
+    std::string error;
+    if (!index.Sync(chainstate.m_chain, chainstate.m_blockman, chainstate.m_chainman.GetConsensus(), *tip, error)) {
+        throw JSONRPCError(RPC_MISC_ERROR, error);
+    }
+    return index;
+}
+
+static RPCHelpMan getfm2regtestwithdrawal()
+{
+    return RPCHelpMan{
+        "getfm2regtestwithdrawal",
+        "Read a native VaultV2 withdrawal authorized by a connected regtest checkpoint.\n",
+        {{"id", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Signed FlowMesh withdrawal action ID"}},
+        RPCResult{RPCResult::Type::OBJ, "", "Connected withdrawal, or null if unknown",
+                  {
+                      {RPCResult::Type::STR_HEX, "id", "Withdrawal ID"},
+                      {RPCResult::Type::STR_HEX, "checkpoint", "Issuing checkpoint ID"},
+                      {RPCResult::Type::NUM, "amount", "Payout in native atoms"},
+                      {RPCResult::Type::STR_HEX, "script_pub_key", "Exact recipient script"},
+                      {RPCResult::Type::OBJ, "paid", "Connected payout, or null if unpaid",
+                       {
+                           {RPCResult::Type::STR_HEX, "txid", "Payout transaction ID"},
+                           {RPCResult::Type::NUM, "vout", "Recipient output index"},
+                           {RPCResult::Type::NUM, "height", "Payout height"},
+                           {RPCResult::Type::STR_HEX, "blockhash", "Payout block hash"},
+                       }, /*skip_type_check=*/true},
+                  }, /*skip_type_check=*/true},
+        RPCExamples{HelpExampleCli("getfm2regtestwithdrawal", "\"<withdrawal-id>\"")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            RequireFm2RegtestCheckpoint(chainman);
+            const uint256 id{ParseHashV(request.params[0], "id")};
+            LOCK(cs_main);
+            const auto receipt{Fm2IndexAtTip(chainman.ActiveChainstate()).GetWithdrawal(id)};
+            if (!receipt) return UniValue::VNULL;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("id", id.GetHex());
+            result.pushKV("checkpoint", receipt->checkpoint.GetHex());
+            result.pushKV("amount", receipt->amount);
+            result.pushKV("script_pub_key", HexStr(receipt->script));
+            UniValue paid;
+            if (receipt->paid) {
+                paid.setObject();
+                paid.pushKV("txid", receipt->paid->txid.GetHex());
+                paid.pushKV("vout", 0);
+                paid.pushKV("height", receipt->paid->height);
+                paid.pushKV("blockhash", receipt->paid->blockhash.GetHex());
+            }
+            result.pushKV("paid", std::move(paid));
+            return result;
+        },
+    };
+}
+
+static COutPoint Fm2PayoutOutPoint(const UniValue& txid, const UniValue& vout)
+{
+    return COutPoint{Txid::FromUint256(ParseHashV(txid, "txid")), vout.getInt<uint32_t>()};
+}
+
+static RPCHelpMan createfm2regtestwithdrawal()
+{
+    return RPCHelpMan{
+        "createfm2regtestwithdrawal",
+        "Build an unsigned VaultV2 regtest payout using explicitly selected confirmed inputs. "
+        "Sign the fee input with its wallet and relay after the issuing checkpoint is finalized.\n",
+        {
+            {"id", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Withdrawal action ID"},
+            {"vault_inputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "One to 64 VaultV2 inputs", {
+                {"input", RPCArg::Type::OBJ, RPCArg::Optional::NO, "", {
+                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Vault transaction ID"},
+                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Vault output index"},
+                }},
+            }},
+            {"fee_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Ordinary native fee sponsor transaction ID"},
+            {"fee_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Fee sponsor output index"},
+            {"fee_atoms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Miner fee in native atoms"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "", "Unsigned payout transaction"},
+        RPCExamples{HelpExampleCli("createfm2regtestwithdrawal",
+            "'<withdrawal-id>' '[{\"txid\":\"<vault-txid>\",\"vout\":0}]' '<fee-txid>' 0 5000")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            RequireFm2RegtestCheckpoint(chainman);
+            const auto& params{chainman.GetConsensus()};
+            const uint256 id{ParseHashV(request.params[0], "id")};
+            const UniValue& inputs{request.params[1].get_array()};
+            const COutPoint sponsor{Fm2PayoutOutPoint(request.params[2], request.params[3])};
+            const CAmount fee{request.params[4].getInt<CAmount>()};
+            if (inputs.empty() || inputs.size() > 64 || fee <= 0 || !MoneyRange(fee)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify one to 64 vault inputs and a positive native fee");
+            }
+
+            LOCK(cs_main);
+            auto& chainstate{chainman.ActiveChainstate()};
+            const auto receipt{Fm2IndexAtTip(chainstate).GetWithdrawal(id)};
+            if (!receipt) throw JSONRPCError(RPC_MISC_ERROR, "unknown withdrawal");
+            if (receipt->paid) throw JSONRPCError(RPC_MISC_ERROR, "withdrawal is already paid");
+
+            const int height{chainstate.m_chain.Height() + 1};
+            auto& coins{chainstate.CoinsTip()};
+            const Coin& fee_coin{coins.AccessCoin(sponsor)};
+            std::string error;
+            const auto ordinary{fee_coin.IsSpent() ? std::nullopt : modern::ViewAssetAwareCoin(fee_coin, height, params, error)};
+            if (!ordinary || ordinary->asset != modern::NativeAsset() || ordinary->amount < fee ||
+                (ordinary->policy_type != static_cast<uint16_t>(modern::PolicyType::OWNER) &&
+                 ordinary->policy_type != static_cast<uint16_t>(modern::PolicyType::LEGACY_LOCK))) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee sponsor must be a confirmed ordinary native output covering the fee");
+            }
+            const CTxOut sponsor_output{ordinary->amount - fee, fee_coin.out.scriptPubKey};
+
+            CMutableTransaction tx;
+            std::set<COutPoint> seen{sponsor};
+            CAmount custody{0};
+            for (size_t i{0}; i < inputs.size(); ++i) {
+                const UniValue& entry{inputs[i].get_obj()};
+                const COutPoint input{Fm2PayoutOutPoint(entry["txid"], entry["vout"])};
+                if (!seen.insert(input).second) throw JSONRPCError(RPC_INVALID_PARAMETER, "Duplicate payout input");
+                const Coin& coin{coins.AccessCoin(input)};
+                if (coin.IsSpent()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Vault input is missing or spent");
+                auto amount{modern::RecognizeFm2RegtestVaultChange(coin.out, height, params)};
+                if (!amount && coin.nHeight <= receipt->anchor_height) {
+                    if (const auto deposit{modern::RecognizeFm2RegtestDeposit(coin.out, height, params)}) amount = deposit->amount;
+                }
+                if (!amount || *amount > MAX_MONEY - custody) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Vault input is outside the eligible checkpoint custody");
+                }
+                custody += *amount;
+                tx.vin.emplace_back(input);
+            }
+            if (custody < receipt->amount) throw JSONRPCError(RPC_INVALID_PARAMETER, "Insufficient eligible VaultV2 value");
+
+            tx.vin.emplace_back(sponsor);
+            tx.vout.emplace_back(receipt->amount, CScript(receipt->script.begin(), receipt->script.end()));
+            if (custody > receipt->amount) {
+                const auto change{modern::MakeFm2RegtestVaultChange(custody - receipt->amount, params)};
+                if (!change) throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to create VaultV2 change");
+                tx.vout.push_back(*change);
+            }
+            if (sponsor_output.nValue > 0) tx.vout.push_back(sponsor_output);
+            std::vector<unsigned char> proof(receipt->checkpoint.begin(), receipt->checkpoint.end());
+            proof.insert(proof.end(), id.begin(), id.end());
+            tx.mpa.push_back({modern::MPA_TYPE_FLOWMESH_VAULT_PROOF, modern::FM2_REGTEST_PAYOUT_VERSION, std::move(proof)});
+            return EncodeHexTx(CTransaction{tx});
+        },
+    };
+}
 #endif
 
 void RegisterBlockchainRPCCommands(CRPCTable& t)
@@ -7906,6 +8059,8 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
 #ifdef B3_REGTEST_SETTLEMENT
         {"blockchain", &createfm2regtestcheckpoint},
         {"blockchain", &getfm2regtestcheckpoint},
+        {"blockchain", &createfm2regtestwithdrawal},
+        {"blockchain", &getfm2regtestwithdrawal},
 #endif
         {"blockchain", &getfinalityset},
         {"blockchain", &getassetstate},

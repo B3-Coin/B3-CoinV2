@@ -64,6 +64,7 @@ enum class HashTag : uint8_t {
     AGREEMENT = 30,        //!< agreement statements and seeds: u8 kind first (agreement/digests.h; M4-AGR-02)
     MESH_SESSION = 31,     //!< seat-mesh HELLO: the session id and the connection's fields (netio/mesh_handshake.h; M4-NET-01)
     MESH_ENDPOINT = 32,    //!< seat endpoint record signed by the seat key (net/tcp_mesh.h; M4-NET-01)
+    NATIVE_WITHDRAWAL_EFFECTS = 33, //!< native regtest withdrawal effects in the totals tree
 };
 
 //! The prefix of every tag text.

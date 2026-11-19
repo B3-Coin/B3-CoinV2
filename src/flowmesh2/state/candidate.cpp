@@ -20,10 +20,10 @@ constexpr Error Invalid(std::string_view detail) { return Error{ErrorCode::INVAL
 } // namespace
 
 Result<CoreState> CoreState::Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets,
-                                     const uint256& seat_set_root)
+                                     const uint256& seat_set_root, bool native_withdrawals)
 {
     if (seat_set_root.IsNull()) return Invalid(GENESIS_ZERO_SEAT_SET);
-    Result<engine::EngineState> state{engine::EngineState::Genesis(profile, markets)};
+    Result<engine::EngineState> state{engine::EngineState::Genesis(profile, markets, native_withdrawals)};
     if (!state.has_value()) return state.error();
     return Ok(CoreState{std::move(state).value(), seat_set_root});
 }
@@ -156,10 +156,11 @@ Result<Candidate> ReexecuteOn(const engine::Engine& engine, const HeadView& pare
 }
 
 Result<HeadView> GenesisHead(const ProfileParams& profile, std::span<const MarketDescriptor> markets, const uint256& domain,
-                             const AuthorityVersion& authority, const Anchor& anchor, const FactCursor& facts_start)
+                             const AuthorityVersion& authority, const Anchor& anchor, const FactCursor& facts_start,
+                             bool native_withdrawals)
 {
     if (authority.profile_hash != ProfileHash(profile)) return Invalid(GENESIS_PROFILE_MISMATCH);
-    Result<CoreState> state{CoreState::Genesis(profile, markets, authority.seat_set_root)};
+    Result<CoreState> state{CoreState::Genesis(profile, markets, authority.seat_set_root, native_withdrawals)};
     if (!state.has_value()) return state.error();
     const Result<StateRootsV0> roots{state->engine.Commit()};
     if (!roots.has_value()) return roots.error();

@@ -527,11 +527,11 @@ BOOST_AUTO_TEST_CASE(expired_proof_passes_and_each_negative_fails)
 BOOST_AUTO_TEST_CASE(regtest_checkpoint_binds_full_native_liabilities)
 {
     AccountLeafV0 alice{LeafOf("alice", 0, {1, 2})};
-    alice.balances.push_back(AssetBalance{AssetId::Native(), 700, 300});
+    alice.balances.push_back(AssetBalance{AssetId::Native(), 1'700, 300});
     AccountLeafV0 bob{LeafOf("bob", 0, {})};
     bob.balances.push_back(AssetBalance{AssetId::Native(), 25, 0});
     SyntheticState state{{alice, bob}};
-    const Atoms liability{1'025};
+    const Atoms liability{2'025};
     const std::array<uint256, 1> totals{TotalsLeafV0{AssetId::Native(), AssetTotals{.deposits = liability}}.LeafValue()};
     state.roots.totals = MerkleRoot(totals);
 
@@ -544,7 +544,7 @@ BOOST_AUTO_TEST_CASE(regtest_checkpoint_binds_full_native_liabilities)
         registrations.push_back(SeatRegistration{key.GetPublicKey(), key.SignPoP()});
     }
     const verify::RegtestCheckpoint checkpoint{1, {}, header, SignCertificate(header, FOUR, {0, 1, 2}),
-                                               state.roots, registrations, state.leaves};
+                                               state.roots, registrations, state.leaves, {}};
     const uint256 vault{LabelHash("fm2/test/native/vault")};
     const uint256 authority{verify::RegtestCheckpointAuthority(vault, header.domain, seats.Root())};
     const std::vector<unsigned char> bytes{checkpoint.Encode()};
@@ -554,7 +554,8 @@ BOOST_AUTO_TEST_CASE(regtest_checkpoint_binds_full_native_liabilities)
     BOOST_CHECK(decoded->Id() == checkpoint.Id());
     const auto proven{verify::VerifyRegtestCheckpoint(*decoded, vault, authority)};
     RequireOk(proven, "verify native checkpoint");
-    BOOST_CHECK_EQUAL(*proven, liability);
+    BOOST_CHECK_EQUAL(proven->liabilities, liability);
+    BOOST_CHECK_EQUAL(proven->effects, 0);
 
     verify::RegtestCheckpoint alternate{checkpoint};
     alternate.certificate = SignCertificate(header, FOUR, {1, 2, 3});
@@ -573,7 +574,31 @@ BOOST_AUTO_TEST_CASE(regtest_checkpoint_binds_full_native_liabilities)
     inflated.certificate = SignCertificate(inflated.header, FOUR, {0, 1, 2});
     // A genuine quorum certificate over inflated leaves still fails against the signed totals component.
     RequireFailure(verify::VerifyRegtestCheckpoint(inflated, vault, authority), ErrorCode::VERIFY_FAILED,
-                   "checkpoint totals differ from native liabilities with zero effects", "account sum differs from certified totals");
+                   "checkpoint totals differ from native liabilities and withdrawal effects", "account sum differs from certified totals");
+
+    verify::RegtestCheckpoint withdrawing{checkpoint};
+    constexpr Atoms withdrawal_amount{1'000};
+    auto withdrawing_account{std::ranges::find(withdrawing.accounts, alice.account, &AccountLeafV0::account)};
+    BOOST_REQUIRE(withdrawing_account != withdrawing.accounts.end());
+    withdrawing_account->balances.front().available -= withdrawal_amount;
+    std::vector<unsigned char> destination(22, 0x44);
+    destination[0] = 0;
+    destination[1] = 0x14;
+    withdrawing.withdrawals.push_back({LabelHash("fm2/test/native/withdrawal"), withdrawal_amount, destination});
+    withdrawing.roots.accounts = SyntheticState(withdrawing.accounts).roots.accounts;
+    withdrawing.roots.totals = MerkleRoot(std::array{
+        TotalsLeafV0{AssetId::Native(), AssetTotals{.deposits = liability, .effects = withdrawal_amount}}.LeafValue(),
+        NativeWithdrawalEffectsLeaf(withdrawing.withdrawals)});
+    withdrawing.header.state_root = withdrawing.roots.Root();
+    withdrawing.certificate = SignCertificate(withdrawing.header, FOUR, {0, 1, 2});
+    const auto effects_decoded{verify::RegtestCheckpoint::Decode(withdrawing.Encode())};
+    RequireOk(effects_decoded, "decode withdrawal checkpoint");
+    const auto effects_verified{verify::VerifyRegtestCheckpoint(*effects_decoded, vault, authority)};
+    RequireOk(effects_verified, "verify withdrawal checkpoint");
+    BOOST_CHECK_EQUAL(effects_verified->liabilities, liability - withdrawal_amount);
+    BOOST_CHECK_EQUAL(effects_verified->effects, withdrawal_amount);
+    withdrawing.withdrawals.front().script.back() ^= 1;
+    BOOST_CHECK(!verify::VerifyRegtestCheckpoint(withdrawing, vault, authority).has_value());
 
     BOOST_CHECK(!verify::VerifyRegtestCheckpoint(checkpoint, LabelHash("fm2/test/native/other-vault"), authority).has_value());
     verify::RegtestCheckpoint duplicated{checkpoint};

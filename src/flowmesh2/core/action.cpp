@@ -74,10 +74,10 @@ std::string_view ToString(TimeInForce tif)
     return "UNKNOWN";
 }
 
-bool KindSupported(ActionKind kind)
+bool KindSupported(ActionKind kind, bool native_withdrawals)
 {
     return kind == ActionKind::PLACE || kind == ActionKind::CANCEL || kind == ActionKind::CANCEL_ALL ||
-           kind == ActionKind::TRANSFER;
+           kind == ActionKind::TRANSFER || (kind == ActionKind::WITHDRAW && native_withdrawals);
 }
 
 namespace {

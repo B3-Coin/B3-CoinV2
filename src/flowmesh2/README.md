@@ -264,8 +264,8 @@ amount in a native B3 transaction output, then fund, sign and broadcast
 the transaction. Every seat waits until the output's block is both under
 B3's persisted finality pin and at least 30 blocks behind the B3 tip.
 `--b3-depth` overrides the default for local testing. The outpoint records
-the deposit once. The keyless vault holds test coins and this slice provides
-no withdrawal path.
+the deposit once. The native withdrawal flow below pays out of the keyless
+vault after a settlement checkpoint.
 
 With a wallet-enabled native B3 build and the FlowMesh binaries above,
 run the full deposit and restart exercise from the repository root.
@@ -302,8 +302,33 @@ witness. It checks the signed liabilities against indexed VaultV2 deposits
 through the certified finalized B3 block. The index advances on block
 connection and discards the orphaned suffix on a reorg. Startup and reindex
 rebuild the index from block files. Witnesses carry account leaves and should
-be used with disposable regtest accounts. Withdrawal effects and production
-performance qualification are tracked separately.
+be used with disposable regtest accounts. Production performance
+qualification is tracked separately.
 
 To test settlement with two native deposits, four B3 nodes and four FlowMesh
 seats, add `--settlement` to the functional command above.
+
+### Native VaultV2 withdrawals
+
+From a funded FlowMesh account, run `fm2-cli withdraw --amount <atoms>
+--destination-script <hex> --wait` using that account's key and trust
+options. The signed action certifies one debit and commits the exact B3
+destination and amount. This regtest path accepts 1,000 to 100,000,000 atoms,
+supports P2PKH, P2WPKH, and P2TR recipient scripts, and keeps up to 64
+cumulative effects per cluster.
+
+Relay the exported checkpoint. Each B3 node checks that the checkpoint's
+remaining liabilities plus all issued effects equal the VaultV2 deposits
+through its certified anchor. After the issuing checkpoint finalizes,
+pass the action ID, confirmed vault outpoints, an ordinary wallet outpoint,
+and the fee in atoms to `createfm2regtestwithdrawal`. Sign with the fee
+wallet and broadcast the resulting hex. Vault inputs carry empty unlocking
+data. The wallet can report incomplete signing for those inputs. B3 checks
+the exact recipient output and returns unused vault value as locked change
+without creating another deposit. `getfm2regtestwithdrawal` reports the
+issuing checkpoint and connected payout, if any.
+
+Add `--withdrawals` to the native functional command to test the signed
+debit, checkpoint finality, wallet payout, one-time receipt, branch change,
+restart, and reindex. The same opt-in B3 build and test authority are used
+throughout.

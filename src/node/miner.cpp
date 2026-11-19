@@ -47,6 +47,7 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <set>
 #include <utility>
 #include <numeric>
 
@@ -859,6 +860,18 @@ bool BlockAssembler::TestChunkTransactions(
                 return std::any_of(tx->mpa.begin(), tx->mpa.end(), modern::IsFm2RegtestCheckpoint);
             }) > 1) {
             return false;
+        }
+        if (chainparams.GetConsensus().fm2_regtest_checkpoint_authority &&
+            std::any_of(txs.begin(), txs.end(), [](const auto& entry) {
+                return modern::FindFm2RegtestPayout(entry.get().GetTx()) != nullptr;
+            })) {
+            std::set<uint256> payouts;
+            for (const auto& tx : candidate.vtx) {
+                if (const auto* payout{modern::FindFm2RegtestPayout(*tx)}) {
+                    const auto reference{modern::DecodeFm2RegtestPayout(*payout)};
+                    if (!reference || !payouts.insert(reference->withdrawal).second) return false;
+                }
+            }
         }
         uint256 candidate_id;
         candidate_id.begin()[0] = 1; // scratch identity; never persisted

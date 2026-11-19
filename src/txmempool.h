@@ -299,6 +299,9 @@ private:
     // Helper to remove all transactions that conflict with a given
     // transaction (used for transactions appearing in a block).
     void removeConflicts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    //! Pending relays indexed by the withdrawal ID so a confirmed payout can
+    //! remove competing transactions even when they spend different coins.
+    std::map<std::pair<uint256, Txid>, txiter> m_fm2_regtest_payouts GUARDED_BY(cs);
 
 public:
     indirectmap<COutPoint, txiter> mapNextTx GUARDED_BY(cs);

@@ -267,7 +267,8 @@ Result<state::HeadView> GenesisDoc::GenesisHead(const ProfileParams& profile, co
 {
     Result<std::vector<MarketDescriptor>> descriptors{Descriptors()};
     if (!descriptors.has_value()) return descriptors.error();
-    return state::GenesisHead(profile, *descriptors, Domain(), Authority(profile, seat_set), base, facts_start);
+    return state::GenesisHead(profile, *descriptors, Domain(), Authority(profile, seat_set), base, facts_start,
+                              b3_regtest_vault.has_value());
 }
 
 std::vector<net::SeatEndpointRecord> GenesisDoc::Endpoints() const

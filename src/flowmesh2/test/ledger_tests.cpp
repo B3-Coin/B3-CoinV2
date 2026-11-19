@@ -273,6 +273,53 @@ BOOST_AUTO_TEST_CASE(transfer_rules_o7)
     RequireOk(ledger.CheckConservation(), "conservation");
 }
 
+BOOST_AUTO_TEST_CASE(native_withdrawals_conserve_funds_and_bound_effects)
+{
+    LedgerState ledger{LedgerState::Create(RegtestProfile(), /*native_withdrawals=*/true).value()};
+    RequireOk(ledger.CreditDeposit(Deposit(ALICE, B3, 1'000'000, TestOutpoint("native withdrawal", 0))), "deposit");
+    BOOST_REQUIRE(ledger.Reserve(ALICE, B3, 500'000).value() == ReserveResult::OK);
+    std::vector<unsigned char> destination(22, 0x42);
+    destination[0] = 0x00;
+    destination[1] = 0x14;
+    const WithdrawPayload withdrawal{B3, 200'000, destination};
+    const ActionId id{LabelHash("native withdrawal 0")};
+    BOOST_REQUIRE(ledger.RequestWithdrawal(ALICE, withdrawal, id).value() == OutcomeCode::WITHDRAWAL_QUEUED);
+    CheckBalance(ledger, ALICE, B3, 300'000, 500'000);
+    BOOST_CHECK_EQUAL(ledger.TotalsOf(B3).deposits, 1'000'000);
+    BOOST_CHECK_EQUAL(ledger.TotalsOf(B3).effects, 200'000);
+    BOOST_CHECK_EQUAL(ledger.TotalsOf(B3).pending, 0);
+    BOOST_REQUIRE_EQUAL(ledger.NativeWithdrawals().size(), 1U);
+    const NativeWithdrawalEffect effect{ledger.NativeWithdrawals().front()};
+    BOOST_CHECK((effect == NativeWithdrawalEffect{id.id, 200'000, destination}));
+    const auto bytes{effect.Encode()};
+    BOOST_CHECK(NativeWithdrawalEffect::Decode(bytes).value() == effect);
+    auto trailing{bytes};
+    trailing.push_back(0);
+    BOOST_CHECK(!NativeWithdrawalEffect::Decode(trailing).has_value());
+    auto changed{effect};
+    changed.script.back() ^= 0x01;
+    BOOST_CHECK(NativeWithdrawalEffectsLeaf(std::span{&effect, 1}) != NativeWithdrawalEffectsLeaf(std::span{&changed, 1}));
+    const LedgerState before{ledger};
+    BOOST_CHECK(ledger.RequestWithdrawal(ALICE, withdrawal, id).value() == OutcomeCode::REJ_BAD_PARAMS);
+    BOOST_CHECK(ledger.RequestWithdrawal(ALICE, WithdrawPayload{B3, 300'001, destination},
+                                         ActionId{LabelHash("above available")}).value() == OutcomeCode::REJ_INSUFFICIENT_AVAILABLE);
+    BOOST_CHECK(ledger.RequestWithdrawal(ALICE, WithdrawPayload{B3, MIN_NATIVE_WITHDRAWAL_ATOMS, {0x51}},
+                                         ActionId{LabelHash("wrong script")}).value() == OutcomeCode::REJ_BAD_PARAMS);
+    BOOST_CHECK(ledger.RequestWithdrawal(ALICE, WithdrawPayload{B3, MIN_NATIVE_WITHDRAWAL_ATOMS - 1, destination},
+                                         ActionId{LabelHash("dust")}).value() == OutcomeCode::REJ_BAD_PARAMS);
+    BOOST_CHECK(ledger == before);
+    for (size_t i{1}; i < MAX_NATIVE_WITHDRAWAL_EFFECTS; ++i) {
+        const ActionId next{LabelHash("native withdrawal " + std::to_string(i))};
+        BOOST_REQUIRE(ledger.RequestWithdrawal(ALICE, WithdrawPayload{B3, MIN_NATIVE_WITHDRAWAL_ATOMS, destination}, next).value() ==
+                      OutcomeCode::WITHDRAWAL_QUEUED);
+    }
+    const LedgerState full{ledger};
+    BOOST_CHECK(ledger.RequestWithdrawal(ALICE, WithdrawPayload{B3, MIN_NATIVE_WITHDRAWAL_ATOMS, destination},
+                                         ActionId{LabelHash("over capacity")}).value() == OutcomeCode::REJ_WITHDRAWAL_CAP);
+    BOOST_CHECK(ledger == full);
+    RequireOk(ledger.CheckConservation(), "native custody conservation");
+}
+
 BOOST_AUTO_TEST_CASE(nonces_and_open_orders)
 {
     LedgerState ledger{Funded()};

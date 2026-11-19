@@ -13,7 +13,7 @@
 namespace flowmesh2 {
 namespace {
 
-constexpr std::array<HashTagInfo, 32> HASH_TAGS{{
+constexpr std::array<HashTagInfo, 33> HASH_TAGS{{
     {HashTag::NET_DOMAIN, "DOMAIN", "B3/FM2/DOMAIN"},
     {HashTag::ACCOUNT, "ACCOUNT", "B3/FM2/ACCOUNT"},
     {HashTag::ACTION, "ACTION", "B3/FM2/ACTION"},
@@ -46,6 +46,7 @@ constexpr std::array<HashTagInfo, 32> HASH_TAGS{{
     {HashTag::AGREEMENT, "AGREEMENT", "B3/FM2/AGREEMENT"},
     {HashTag::MESH_SESSION, "MESH_SESSION", "B3/FM2/MESH_SESSION"},
     {HashTag::MESH_ENDPOINT, "MESH_ENDPOINT", "B3/FM2/MESH_ENDPOINT"},
+    {HashTag::NATIVE_WITHDRAWAL_EFFECTS, "NATIVE_WITHDRAWAL_EFFECTS", "B3/FM2/NATIVE_WITHDRAWAL_EFFECTS"},
 }};
 
 // Append-only shape: contiguous from 1, unique names, text = prefix + name.

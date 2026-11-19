@@ -51,6 +51,7 @@ static_assert(FRESH_FINALITY_KEY_EVIDENCE_VERIFY_COST == 700);
 inline int64_t PayloadRecordVerifyCost(const uint16_t type, const uint16_t version)
 {
     if (type == CREATION_ACTION_FLOWMESH_CHECKPOINT && version == 2) return MAX_TX_PAYLOAD_COST;
+    if (type == CREATION_ACTION_FLOWMESH_VAULT_PROOF && version == 2) return FLOWMESH_VAULT_PROOF_VERIFY_COST;
     if (version != 1) return 0;
     switch (type) {
     case CREATION_ACTION_FINALITY_CERTIFICATE: return FINALITY_CERTIFICATE_VERIFY_COST;

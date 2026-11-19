@@ -11,6 +11,7 @@
 #include <consensus/consensus.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <modern/mpa.h>
 #include <modern/payload_cost.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
@@ -237,6 +238,11 @@ void CTxMemPool::addNewTransaction(CTxMemPool::txiter newit)
     cachedInnerUsage += entry.DynamicMemoryUsage();
 
     const CTransaction& tx = newit->GetTx();
+    if (const auto* payout{modern::FindFm2RegtestPayout(tx)}) {
+        if (const auto reference{modern::DecodeFm2RegtestPayout(*payout)}) {
+            m_fm2_regtest_payouts.emplace(std::pair{reference->withdrawal, tx.GetHash()}, newit);
+        }
+    }
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
         mapNextTx.insert(std::make_pair(&tx.vin[i].prevout, newit));
     }
@@ -284,6 +290,12 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
 
     for (const CTxIn& txin : it->GetTx().vin)
         mapNextTx.erase(txin.prevout);
+
+    if (const auto* payout{modern::FindFm2RegtestPayout(it->GetTx())}) {
+        if (const auto reference{modern::DecodeFm2RegtestPayout(*payout)}) {
+            m_fm2_regtest_payouts.erase({reference->withdrawal, it->GetTx().GetHash()});
+        }
+    }
 
     RemoveUnbroadcastTx(it->GetTx().GetHash(), true /* add logging because unchecked */);
 
@@ -400,6 +412,17 @@ void CTxMemPool::removeConflicts(const CTransaction &tx)
                 removeRecursive(it->second, MemPoolRemovalReason::CONFLICT);
             }
         }
+    }
+    const auto* payout{modern::FindFm2RegtestPayout(tx)};
+    if (!payout) return;
+    const auto reference{modern::DecodeFm2RegtestPayout(*payout)};
+    if (!reference) return;
+    while (true) {
+        const auto conflict{m_fm2_regtest_payouts.lower_bound({reference->withdrawal, Txid{}})};
+        if (conflict == m_fm2_regtest_payouts.end() || conflict->first.first != reference->withdrawal) break;
+        const auto entry{conflict->second};
+        ClearPrioritisation(entry->GetTx().GetHash());
+        removeRecursive(entry, MemPoolRemovalReason::CONFLICT);
     }
 }
 
@@ -779,7 +802,7 @@ void CCoinsViewMemPool::Reset()
 size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
     // Estimate the overhead of mapTx to be 9 pointers (3 pointers per index) + an allocation, as no exact formula for boost::multi_index_contained is implemented.
-    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 9 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(txns_randomized) + m_txgraph->GetMainMemoryUsage() + cachedInnerUsage;
+    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 9 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(txns_randomized) + memusage::DynamicUsage(m_fm2_regtest_payouts) + m_txgraph->GetMainMemoryUsage() + cachedInnerUsage;
 }
 
 void CTxMemPool::RemoveUnbroadcastTx(const Txid& txid, const bool unchecked) {

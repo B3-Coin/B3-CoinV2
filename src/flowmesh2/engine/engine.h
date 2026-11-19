@@ -88,7 +88,7 @@ Result<std::vector<size_t>> CanonicalOrder(std::span<const VerifiedAction> origi
  */
 enum class SlotPhase : uint8_t {
     DEPOSITS = 1,     //!< chain facts: deposits credit accounts
-    ACCOUNT = 2,      //!< TRANSFER (later WITHDRAW, M2-LED-05)
+    ACCOUNT = 2,      //!< TRANSFER and native regtest WITHDRAW
     CANCELS = 3,      //!< CANCEL by OrderId and CANCEL_ALL
     POST_ONLY = 4,    //!< PLACE POST_ONLY: rest, or REJ_WOULD_CROSS
     TAKERS = 5,       //!< PLACE GTC/IOC: reserve all, then one A2 sweep per market
@@ -101,17 +101,12 @@ bool IsKnown(SlotPhase phase);
 //! Registry name; "UNKNOWN" for an unregistered value.
 std::string_view ToString(SlotPhase phase);
 
-/** The phase in which `action` executes: TRANSFER in ACCOUNT, CANCEL and
- * CANCEL_ALL in CANCELS, a POST_ONLY PLACE in POST_ONLY, a GTC or IOC PLACE
- * in TAKERS. A PLACE or CANCEL_ALL whose payload does not decode returns the
- * decoder's error. The other kinds are the engine branches the outline
- * leaves as stubs; the validity predicate refuses them first
- * (KindSupported), so a validated slot never reaches them:
- * - WITHDRAW: NotImplemented(M2-LED-05) (phase ACCOUNT once done);
- * - SPOT_TO_FUTURES, FUTURES_TO_SPOT: NotImplemented(M2-LED-06).
- * INVALID_INPUT for an unregistered kind.
+/** TRANSFER and native regtest WITHDRAW execute in ACCOUNT. CANCEL and
+ * CANCEL_ALL execute in CANCELS. PLACE uses POST_ONLY or TAKERS based on its
+ * time in force. This propagates decoder errors for PLACE and CANCEL_ALL.
+ * General withdrawals and futures transfers remain M2-LED-05 and M2-LED-06.
  */
-Result<SlotPhase> PhaseOf(const ActionV2& action);
+Result<SlotPhase> PhaseOf(const ActionV2& action, bool native_withdrawals = false);
 
 /** The arrival_rank (engine/book.h) of an order that starts resting in the
  * slot at `height`, in `phase` (POST_ONLY or REST), at canonical `rank`:
@@ -142,7 +137,8 @@ struct EngineState {
     /** The state at genesis: LedgerState::Create(profile) and one empty book
      * per market (BookSet::Create); their errors propagate.
      */
-    static Result<EngineState> Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets);
+    static Result<EngineState> Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets,
+                                      bool native_withdrawals = false);
 
     //! Every market, ascending MarketId.
     std::vector<MarketDescriptor> Markets() const;
@@ -210,7 +206,7 @@ struct SlotInputs {
 };
 
 //! The decoded payload of an action kind the engine executes.
-using ActionPayload = std::variant<PlacePayload, CancelPayload, CancelAllPayload, TransferPayload>;
+using ActionPayload = std::variant<PlacePayload, CancelPayload, CancelAllPayload, TransferPayload, WithdrawPayload>;
 
 //! One validated original: the verified action, its decoded payload and its phase.
 struct SlotAction {
@@ -283,9 +279,9 @@ class ValidatedSlot;
  *     outpoint credited in the parent or twice in the slot) is
  *     DEPOSIT_REFUSED;
  *  8. every original, in proposal order: exact decode under the profile
- *     (ACTION_MALFORMED); its domain (ACTION_DOMAIN); KindSupported, so
- *     CANCEL_ALL, WITHDRAW and the futures transfers are refused here
- *     (ACTION_KIND); its payload decodes (ACTION_PAYLOAD); MaxDelayValid
+ *     (ACTION_MALFORMED); its domain (ACTION_DOMAIN); KindSupported under
+ *     the parent ledger's mode (ACTION_KIND); its payload decodes
+ *     (ACTION_PAYLOAD); MaxDelayValid
  *     and InExpiryWindow(ref_slot, max_delay, height) (ACTION_WINDOW); no
  *     earlier original has its ActionId (DUPLICATE_ACTION) or its (account,
  *     nonce) (DUPLICATE_NONCE); the signer's account exists in the parent

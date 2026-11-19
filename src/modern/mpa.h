@@ -16,6 +16,7 @@
 #include <modern/flowmesh_checkpoint.h>
 #include <modern/flowmesh_seat.h>
 #include <modern/flowmesh_vault_proof.h>
+#include <modern/fm2_regtest_vault.h>
 #include <modern/fn_pod.h>
 #include <modern/metadata_cell.h>
 #include <modern/payload_cost.h>
@@ -95,11 +96,40 @@ inline constexpr uint16_t MPA_TYPE_FINALITY_CERTIFICATE_V2{CREATION_ACTION_FINAL
 inline constexpr uint16_t MPA_TYPE_FRESH_FINALITY_KEY_EVIDENCE{CREATION_ACTION_FRESH_FINALITY_KEY_EVIDENCE};
 inline constexpr uint16_t MPA_VERSION_V1{1};
 inline constexpr uint16_t FM2_REGTEST_CHECKPOINT_VERSION{2};
+inline constexpr uint16_t FM2_REGTEST_PAYOUT_VERSION{2};
+inline constexpr size_t FM2_REGTEST_PAYOUT_BYTES{2 * uint256::size()};
 
 inline bool IsFm2RegtestCheckpoint(const CMpaRecord& record)
 {
     return record.payload_type == MPA_TYPE_FLOWMESH_CHECKPOINT &&
            record.payload_version == FM2_REGTEST_CHECKPOINT_VERSION;
+}
+
+inline bool IsFm2RegtestPayout(const CMpaRecord& record)
+{
+    return record.payload_type == MPA_TYPE_FLOWMESH_VAULT_PROOF &&
+           record.payload_version == FM2_REGTEST_PAYOUT_VERSION;
+}
+
+struct Fm2RegtestPayoutReference {
+    uint256 checkpoint;
+    uint256 withdrawal;
+};
+
+inline const CMpaRecord* FindFm2RegtestPayout(const CTransaction& tx)
+{
+    const auto record{std::find_if(tx.mpa.begin(), tx.mpa.end(), IsFm2RegtestPayout)};
+    return record == tx.mpa.end() ? nullptr : &*record;
+}
+
+inline std::optional<Fm2RegtestPayoutReference> DecodeFm2RegtestPayout(const CMpaRecord& record)
+{
+    if (!IsFm2RegtestPayout(record) || record.payload.size() != FM2_REGTEST_PAYOUT_BYTES) return std::nullopt;
+    Fm2RegtestPayoutReference result;
+    std::copy_n(record.payload.begin(), uint256::size(), result.checkpoint.begin());
+    std::copy_n(record.payload.begin() + uint256::size(), uint256::size(), result.withdrawal.begin());
+    if (result.checkpoint.IsNull() || result.withdrawal.IsNull()) return std::nullopt;
+    return result;
 }
 
 enum class PayloadTypeStatus { UNKNOWN, INACTIVE, ACTIVE };
@@ -110,7 +140,8 @@ inline PayloadTypeStatus GetPayloadTypeStatus(const uint16_t type, const uint16_
                                               const Consensus::Params& params,
                                               const std::optional<int> height = std::nullopt)
 {
-    if (type == MPA_TYPE_FLOWMESH_CHECKPOINT && version == FM2_REGTEST_CHECKPOINT_VERSION) {
+    if ((type == MPA_TYPE_FLOWMESH_CHECKPOINT && version == FM2_REGTEST_CHECKPOINT_VERSION) ||
+        (type == MPA_TYPE_FLOWMESH_VAULT_PROOF && version == FM2_REGTEST_PAYOUT_VERSION)) {
         return height && params.fm2_regtest_vault && params.fm2_regtest_checkpoint_authority &&
                        Consensus::FlowMeshRulesActive(*height, params)
                    ? PayloadTypeStatus::ACTIVE
@@ -222,6 +253,14 @@ inline bool CheckTransactionMpa(const CTransaction& tx, const Consensus::Params&
                                 const std::optional<int> height, std::string& error)
 {
     const size_t bridge_bindings{BridgeBindingOutputCount(tx)};
+    const bool payout{FindFm2RegtestPayout(tx) != nullptr};
+    if (!payout && height && params.fm2_regtest_checkpoint_authority &&
+        std::any_of(tx.vout.begin(), tx.vout.end(), [&](const CTxOut& output) {
+            return RecognizeFm2RegtestVaultChange(output, *height, params).has_value();
+        })) {
+        error = "mpa-orphan-fm2-regtest-vault-change";
+        return false;
+    }
     if (tx.mpa.empty()) {
         if (bridge_bindings != 0) {
             error = "mpa-orphan-bridge-binding";
@@ -268,6 +307,11 @@ inline bool CheckTransactionMpa(const CTransaction& tx, const Consensus::Params&
             // regtest checkpoint validator. It cannot carry other MPA effects.
             if (tx.mpa.size() != 1 || rec.payload.empty()) {
                 error = "mpa-invalid-fm2-regtest-checkpoint-carrier";
+                return false;
+            }
+        } else if (IsFm2RegtestPayout(rec)) {
+            if (tx.mpa.size() != 1 || tx.IsCoinBase() || tx.IsCoinStake() || !DecodeFm2RegtestPayout(rec)) {
+                error = "mpa-invalid-fm2-regtest-payout-carrier";
                 return false;
             }
         } else if (!PayloadSizeAllowed(rec.payload_type, rec.payload.size())) {
@@ -320,6 +364,7 @@ inline bool CheckTransactionMpa(const CTransaction& tx, const Consensus::Params&
             return false;
         }
         if (rec.payload_type == MPA_TYPE_FLOWMESH_VAULT_PROOF &&
+            rec.payload_version == MPA_VERSION_V1 &&
             !DecodeFlowMeshVaultProofV1(rec.payload)) {
             error = "mpa-malformed-flowmesh-vault-proof";
             return false;

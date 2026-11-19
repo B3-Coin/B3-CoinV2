@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The B3Coin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Exercise FlowMesh V2 vault deposits and settlement on native B3 regtest."""
+"""Exercise FlowMesh V2 vault deposits, settlement and withdrawals on native B3 regtest."""
 
 import json
 import subprocess
@@ -12,11 +12,14 @@ from pathlib import Path
 from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, FlowMeshReleaseTest
 from test_framework.messages import CTransaction, CTxOut, tx_from_hex
 from test_framework.test_framework import SkipTest
-from test_framework.util import assert_equal, p2p_port, rpc_port
+from test_framework.util import assert_equal, assert_raises_rpc_error, p2p_port, rpc_port
 
 
 NATIVE_DEPTH = 2  # Less than the fixture's finality checkpoint depth (3).
 DEPOSIT_ATOMS = 2_000_000_000
+WITHDRAWAL_ATOMS = 25_000_000
+PAYOUT_FEE_ATOMS = 1_000_000
+B3_ATOMS = 1_000_000_000
 NUM_SEATS = 4
 FM2_TOOLS = ("fm2d", "fm2-keygen", "fm2-cli")
 CHECKPOINT_LINK_BYTES = 8 + 32  # sequence and previous checkpoint hash
@@ -35,9 +38,13 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
                             help="directory containing fm2d, fm2-keygen and fm2-cli (default: the configured build's bin directory)")
         parser.add_argument("--settlement", action="store_true",
                             help="also qualify native settlement checkpoints")
+        parser.add_argument("--withdrawals", action="store_true",
+                            help="also qualify payouts through native settlement checkpoints")
 
     def skip_test_if_missing_module(self):
         super().skip_test_if_missing_module()
+        if self.options.withdrawals:
+            self.options.settlement = True
         if self.options.settlement and not self.config["components"].getboolean("ENABLE_REGTEST_SETTLEMENT", fallback=False):
             raise SkipTest("Native settlement requires a B3 build with ENABLE_REGTEST_SETTLEMENT=ON.")
         env = self.config["environment"]
@@ -138,13 +145,13 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         assert_equal(state["head_verified"], True)
         return state
 
-    def check_balance(self, state):
+    def check_balance(self, state, available=DEPOSIT_ATOMS):
         if state["status"] == "UNKNOWN":
             return False
         assert_equal(state["status"], "FOUND")
         assert_equal(state["verified"], True)
         assert_equal(state["leaf"]["balances"], [{
-            "asset": "B3", "asset_id": self.asset_id, "available": DEPOSIT_ATOMS, "reserved": 0,
+            "asset": "B3", "asset_id": self.asset_id, "available": available, "reserved": 0,
         }])
         return True
 
@@ -152,10 +159,14 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         n0 = self.nodes[0]
         self.set_chain_time(self.mock_time)
         self.mine_corridor(101)
-        for node in self.nodes[1:]:
-            n0.sendtoaddress(node.get_deterministic_priv_key().address, 120)
+        addresses = [node.get_deterministic_priv_key().address for node in self.nodes[1:]]
+        funding = [n0.sendtoaddress(address, 120) for address in addresses]
+        assert set(funding) <= set(n0.getrawmempool()), "Validator funding failed to enter the B3 mempool"
         self.synchronize_mempools()
         self.mine_corridor(1)
+        assert set(funding) <= set(n0.getblock(n0.getbestblockhash())["tx"]), "Validator funding was not mined"
+        for node, address in zip(self.nodes[1:], addresses):
+            assert_equal(node.getreceivedbyaddress(address, 1), Decimal(120))
         for node, amount in zip(self.nodes, (40, 30, 20, 10)):
             node.createstake(amount)
             node.bindfinalitykey()
@@ -204,16 +215,21 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         account = self.cli("keygen")["account"]
 
         checkpoints = None
+        withdrawal = None
         try:
-            deposit_height = self.exercise_deposit(n0, vault, account)
+            deposit_height, vault_input = self.exercise_deposit(n0, vault, account)
             if self.options.settlement:
                 checkpoints = self.exercise_settlement(n0, deposit_height, account, vault["vault_id"])
+            if self.options.withdrawals:
+                withdrawal = self.exercise_withdrawal(n0, account, vault_input, checkpoints[-1])
             for seat in list(self.seats):
                 assert_equal(self.stop_seat(seat), 0)
         finally:
             for seat in list(self.seats):
                 self.stop_seat(seat)
-        if checkpoints is not None:
+        if withdrawal is not None:
+            self.check_withdrawal_recovery(n0, *withdrawal)
+        elif checkpoints is not None:
             self.check_checkpoint_recovery(n0, *checkpoints)
 
     def broadcast_deposit(self, node, account, vault_id):
@@ -292,7 +308,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.wait_for_height(old_height + 3)
         for seat in self.seats:
             assert self.check_balance(self.account_state(seat, account))
-        return height
+        return height, {"txid": txid, "vout": 0}
 
     def wait_for_checkpoint_proof(self, min_anchor, min_slot=1, liabilities=DEPOSIT_ATOMS):
         artifact = None
@@ -383,13 +399,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         start = n0.getblockcount() + 1
         self.mine_pos_blocks(1)
         second_deposit_height = self.transaction_height(n0, txid, start)
-        for _ in range(20):
-            status = n0.getfm2regtestchain(0, n0.getblockhash(0), NATIVE_DEPTH, 1)
-            if status["pin"] and status["pin"]["height"] >= second_deposit_height:
-                break
-            self.mine_pos_blocks(1)
-        else:
-            raise AssertionError(f"B3 finality did not reach the second deposit at {second_deposit_height}")
+        self.advance_finality_through(n0, second_deposit_height)
         assert_equal(n0.getfm2regtestcheckpoint(), first)
         next_artifact = self.wait_for_checkpoint_proof(second_deposit_height, first["slot"] + 1, 2 * DEPOSIT_ATOMS)
         wrong_parent = self.link_checkpoint(next_artifact, 2, "00" * 32)
@@ -397,6 +407,123 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         next_proof = self.link_checkpoint(next_artifact, 2, first["id"])
         second = self.publish_checkpoint_v2(n0, next_proof, next_artifact, 2)
         return first, second
+
+    def advance_finality_through(self, node, height):
+        genesis = node.getblockhash(0)
+        for _ in range(20):
+            status = node.getfm2regtestchain(0, genesis, NATIVE_DEPTH, 1)
+            if status["pin"] and status["pin"]["height"] >= height and status["tip"]["height"] - NATIVE_DEPTH >= height:
+                return
+            self.mine_pos_blocks(1)
+        raise AssertionError(f"B3 finality and depth did not cover height {height}: {status}")
+
+    @staticmethod
+    def sponsor_coin(node):
+        return next(coin for coin in node.listunspent()
+                    if coin["spendable"] and coin["safe"] and coin["amount"] >= Decimal(5))
+
+    def exercise_withdrawal(self, n0, account, vault_input, previous):
+        recipient = self.nodes[1]
+        address = recipient.getnewaddress()
+        destination = recipient.getaddressinfo(address)["scriptPubKey"]
+
+        self.log.info("Certify a client-signed native B3 withdrawal")
+        requested = self.cli(
+            "withdraw", "--outbox", self.work / "client-outbox",
+            "--amount", WITHDRAWAL_ATOMS, "--destination-script", destination, "--wait", "--wait-ms", 9000,
+        )
+        action_id = requested["action_id"]
+        result = requested["result"]
+        assert_equal(result["status"], "INCLUDED")
+        assert_equal(result["verified"], True)
+        assert_equal(result["outcome"]["code"], "WITHDRAWAL_QUEUED")
+        assert_equal(result["outcome"]["deltas"], [{
+            "account": account, "asset": "B3", "available_delta": -WITHDRAWAL_ATOMS, "reserved_delta": 0,
+        }])
+        assert_equal(n0.getfm2regtestwithdrawal(action_id), None)
+        assert_equal(recipient.getreceivedbyaddress(address, 0), Decimal(0))
+
+        remaining = 2 * DEPOSIT_ATOMS - WITHDRAWAL_ATOMS
+        artifact = self.wait_for_checkpoint_proof(1, result["height"], remaining)
+        sequence = previous["sequence"] + 1
+        proof = self.link_checkpoint(artifact, sequence, previous["id"])
+        checkpoint = self.publish_checkpoint_v2(n0, proof, artifact, sequence)
+        expected = {
+            "id": action_id, "checkpoint": checkpoint["id"], "amount": WITHDRAWAL_ATOMS,
+            "script_pub_key": destination, "paid": None,
+        }
+        for node in self.nodes:
+            assert_equal(node.getfm2regtestwithdrawal(action_id), expected)
+
+        sponsor = self.sponsor_coin(n0)
+        raw = n0.createfm2regtestwithdrawal(action_id, [vault_input], sponsor["txid"], sponsor["vout"], PAYOUT_FEE_ATOMS)
+        signed = n0.signrawtransactionwithwallet(raw)["hex"]
+        decoded = n0.decoderawtransaction(signed)
+        payload = bytes.fromhex(checkpoint["id"])[::-1] + bytes.fromhex(action_id)[::-1]
+        assert_equal(decoded["mpa"], [{"type": 9, "version": 2, "payload": payload.hex()}])
+        inputs = {(txin["txid"], txin["vout"]): txin for txin in decoded["vin"]}
+        assert_equal(set(inputs), {(sponsor["txid"], sponsor["vout"]), (vault_input["txid"], vault_input["vout"])})
+        sponsor_in = inputs[sponsor["txid"], sponsor["vout"]]
+        assert sponsor_in["scriptSig"]["hex"] or sponsor_in.get("txinwitness")
+        vault_in = inputs[vault_input["txid"], vault_input["vout"]]
+        assert_equal(vault_in["scriptSig"]["hex"], "")
+        assert not vault_in.get("txinwitness")
+        payment, = [vout for vout in decoded["vout"] if vout["scriptPubKey"]["hex"] == destination]
+        value = Decimal(WITHDRAWAL_ATOMS) / B3_ATOMS
+        assert_equal(payment["n"], 0)
+        assert_equal(payment["value"], value)
+        change, = [vout for vout in decoded["vout"] if vout["value"] == Decimal(DEPOSIT_ATOMS - WITHDRAWAL_ATOMS) / B3_ATOMS]
+        assert_equal(sum(vout["value"] for vout in decoded["vout"]),
+                     sponsor["amount"] + Decimal(DEPOSIT_ATOMS - PAYOUT_FEE_ATOMS) / B3_ATOMS)
+
+        self.log.info("Keep the payout ineligible until its issuing checkpoint finalizes")
+        rejected, = n0.testmempoolaccept([signed])
+        assert_equal(rejected["allowed"], False)
+        assert "finalized" in json.dumps(rejected).lower(), rejected
+        self.advance_finality_through(n0, checkpoint["height"])
+
+        accepted, = n0.testmempoolaccept([signed])
+        assert accepted["allowed"], accepted
+        txid = n0.sendrawtransaction(signed)
+        self.synchronize_mempools()
+        start = n0.getblockcount() + 1
+        self.mine_pos_blocks(1)
+        height = self.transaction_height(n0, txid, start)
+        paid = {
+            "txid": txid, "vout": payment["n"], "height": height, "blockhash": n0.getblockhash(height),
+        }
+        paid_record = {**expected, "paid": paid}
+        for node in self.nodes:
+            assert_equal(node.getfm2regtestwithdrawal(action_id), paid_record)
+        assert_equal(n0.gettxout(vault_input["txid"], vault_input["vout"], False), None)
+        assert_equal(n0.gettxout(txid, change["n"], False)["value"], change["value"])
+        assert_equal(recipient.getreceivedbyaddress(address, 1), value)
+
+        self.log.info("Undo and restore the payout on a shallow B3 branch change")
+        n0.invalidateblock(paid["blockhash"])
+        assert_equal(n0.getfm2regtestwithdrawal(action_id), expected)
+        assert_equal(n0.gettxout(txid, paid["vout"], False), None)
+        assert_equal(n0.gettxout(vault_input["txid"], vault_input["vout"], False)["value"], Decimal(DEPOSIT_ATOMS) / B3_ATOMS)
+        n0.reconsiderblock(paid["blockhash"])
+        assert_equal(n0.getfm2regtestwithdrawal(action_id), paid_record)
+
+        # The old effect stays paid even if a relay supplies fresh fee funds and unspent vault change.
+        replacement_sponsor = self.sponsor_coin(n0)
+        assert_raises_rpc_error(
+            -1, "already paid", n0.createfm2regtestwithdrawal, action_id, [{"txid": txid, "vout": change["n"]}],
+            replacement_sponsor["txid"], replacement_sponsor["vout"], PAYOUT_FEE_ATOMS,
+        )
+        self.advance_finality_through(n0, height)
+        anchor_parent = n0.getblockhash(height - 1)
+        payout_block, = n0.getfm2regtestchain(height - 1, anchor_parent, NATIVE_DEPTH, 1)["blocks"]
+        assert_equal(payout_block["hash"], paid["blockhash"])
+        assert_equal(payout_block["deposits"], [])
+        self.wait_for_checkpoint_proof(height, result["height"], remaining)
+        for seat in self.seats:
+            assert self.check_balance(self.account_state(seat, account), remaining)
+        assert_equal(recipient.getreceivedbyaddress(address, 1), value)
+        self.log.info("All B3 validators confirmed exactly one payout of %d atoms to the requested wallet script", WITHDRAWAL_ATOMS)
+        return checkpoint, paid_record
 
     def check_checkpoint_recovery(self, n0, first, second):
         self.log.info("Disconnect and reconnect B3's above-pin settlement block")
@@ -410,6 +537,15 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         assert_equal(n0.getfm2regtestcheckpoint(), second)
         self.restart_node(0, extra_args=[*self.extra_args[0], "-reindex"])
         self.wait_until(lambda: n0.getfm2regtestcheckpoint() == second, timeout=60)
+
+    def check_withdrawal_recovery(self, n0, checkpoint, withdrawal):
+        self.log.info("Restart and reindex a B3 node with the finalized payout")
+        self.restart_node(0, extra_args=self.extra_args[0])
+        assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
+        assert_equal(n0.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
+        self.restart_node(0, extra_args=[*self.extra_args[0], "-reindex"])
+        self.wait_until(lambda: n0.getfm2regtestwithdrawal(withdrawal["id"]) == withdrawal, timeout=60)
+        assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
 
 
 if __name__ == "__main__":

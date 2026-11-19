@@ -131,7 +131,7 @@ std::string_view ToString(SlotPhase phase)
     return "UNKNOWN";
 }
 
-Result<SlotPhase> PhaseOf(const ActionV2& action)
+Result<SlotPhase> PhaseOf(const ActionV2& action, bool native_withdrawals)
 {
     switch (action.kind) {
     case ActionKind::PLACE: {
@@ -149,7 +149,8 @@ Result<SlotPhase> PhaseOf(const ActionV2& action)
         return Ok(SlotPhase::CANCELS);
     }
     case ActionKind::WITHDRAW:
-        return NotImplemented("M2-LED-05"); // TODO(rebirth:M2-LED-05) WITHDRAW in phase 2 through LedgerState::RequestWithdrawal
+        if (native_withdrawals) return Ok(SlotPhase::ACCOUNT);
+        return NotImplemented("M2-LED-05"); // TODO(rebirth:M2-LED-05) general withdrawal reservation
     case ActionKind::SPOT_TO_FUTURES:
     case ActionKind::FUTURES_TO_SPOT:
         return NotImplemented("M2-LED-06"); // TODO(rebirth:M2-LED-06) spot/futures cash transfers in phase 2
@@ -175,9 +176,10 @@ Result<uint64_t> ArrivalRank(uint64_t height, SlotPhase phase, uint64_t rank, ui
 
 // ---- EngineState -----------------------------------------------------------------
 
-Result<EngineState> EngineState::Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets)
+Result<EngineState> EngineState::Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets,
+                                         bool native_withdrawals)
 {
-    Result<ledger::LedgerState> ledger{ledger::LedgerState::Create(profile)};
+    Result<ledger::LedgerState> ledger{ledger::LedgerState::Create(profile, native_withdrawals)};
     if (!ledger.has_value()) return ledger.error();
     Result<BookSet> books{BookSet::Create(markets)};
     if (!books.has_value()) return books.error();
@@ -298,7 +300,11 @@ std::optional<ActionPayload> DecodePayload(const ActionV2& action)
         if (!transfer.has_value()) return std::nullopt;
         return ActionPayload{std::move(transfer).value()};
     }
-    case ActionKind::WITHDRAW:
+    case ActionKind::WITHDRAW: {
+        Result<WithdrawPayload> withdrawal{action.Withdraw()};
+        if (!withdrawal.has_value()) return std::nullopt;
+        return ActionPayload{std::move(withdrawal).value()};
+    }
     case ActionKind::SPOT_TO_FUTURES:
     case ActionKind::FUTURES_TO_SPOT:
         break;
@@ -394,10 +400,10 @@ Result<ValidatedSlot> ValidateSlotInputs(const HeadView& parent, const SlotInput
         if (!decoded.has_value()) return Invalid(SLOT_ACTION_MALFORMED);
         ActionV2 action{std::move(decoded).value()};
         if (action.domain != inputs.domain) return Invalid(SLOT_ACTION_DOMAIN);
-        if (!KindSupported(action.kind)) return Invalid(SLOT_ACTION_KIND);
+        if (!KindSupported(action.kind, ledger.NativeWithdrawalsEnabled())) return Invalid(SLOT_ACTION_KIND);
         std::optional<ActionPayload> payload{DecodePayload(action)};
         if (!payload.has_value()) return Invalid(SLOT_ACTION_PAYLOAD);
-        const Result<SlotPhase> phase{PhaseOf(action)};
+        const Result<SlotPhase> phase{PhaseOf(action, ledger.NativeWithdrawalsEnabled())};
         if (!phase.has_value()) return Invalid(SLOT_ACTION_PAYLOAD);
         if (!action.MaxDelayValid(profile) || !InExpiryWindow(action.ref_slot, action.max_delay, height)) {
             return Invalid(SLOT_ACTION_WINDOW);
@@ -580,10 +586,20 @@ private:
         for (size_t rank{0}; rank < Count(); ++rank) {
             const SlotAction& a{At(rank)};
             if (a.phase != SlotPhase::ACCOUNT) continue;
+            ActionRecord& record{m_records[rank]};
+            if (const auto* withdrawal{std::get_if<WithdrawPayload>(&a.payload)}) {
+                const Result<OutcomeCode> code{Ledger().RequestWithdrawal(a.action.Account(), *withdrawal, a.action.Id())};
+                if (!code.has_value()) return code.error();
+                record.code = *code;
+                if (*code == OutcomeCode::WITHDRAWAL_QUEUED) {
+                    const Result<void> debit{record.deltas.Add(a.action.Account(), withdrawal->asset, -withdrawal->amount, 0)};
+                    if (!debit.has_value()) return debit.error();
+                }
+                continue;
+            }
             const TransferPayload& t{std::get<TransferPayload>(a.payload)};
             const Result<OutcomeCode> code{Ledger().Transfer(a.action.Account(), t.to, t.asset, t.amount)};
             if (!code.has_value()) return code.error();
-            ActionRecord& record{m_records[rank]};
             record.code = *code;
             if (*code == OutcomeCode::TRANSFERRED) {
                 const Result<void> from{record.deltas.Add(a.action.Account(), t.asset, -t.amount, 0)};

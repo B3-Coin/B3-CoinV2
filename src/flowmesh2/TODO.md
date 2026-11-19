@@ -268,7 +268,7 @@ for M10. ARCHITECTURE.md §0 and §15 describe each.
 |---|---|---|---|---|---|---|---|---|---|
 | MB1-B3D-01 | MB1 | todo | NONE | — | `VaultV2` outputs. The owner-approved native deposit slice for modern regtest landed in Stage 3 step 3. | b3d | CONS-13 checklist | MB1/MB1-B3D-01/ | plan §3.6, D2, OWNER-GATED |
 | MB1-B3D-02 | MB1 | outline | STUB | R4 | `CheckpointV2` MPA record and validation, including conservation. Stage 3 step 4 implements the isolated native-only, zero-effects regtest witness with fixed seats. | `core/facts` `CheckpointAcceptedFact` codec and `FactId` (R4); b3d | a forged root over the vault is refused | MB1/MB1-B3D-02/ | PLAN-3, OWNER-GATED |
-| MB1-B3D-03 | MB1 | todo | NONE | — | Caps, 360-block delay, `PauseV2` | b3d | boundary tests | MB1/MB1-B3D-03/ | PLAN-4, PLAN-6, OWNER-GATED |
+| MB1-B3D-03 | MB1 | todo | NONE | — | Caps, 360-block delay, `PauseV2`. Stage 3 step 5 implements the isolated capped native regtest payout against a finalized CheckpointV2. | b3d | boundary tests | MB1/MB1-B3D-03/ | PLAN-4, PLAN-6, OWNER-GATED |
 | MB1-B3D-04 | MB1 | todo | NONE | — | `Q_min`, maturity, pacing | b3d | boundary tests | MB1/MB1-B3D-04/ | PLAN-5, D16, OWNER-GATED |
 | MB1-B3D-05 | MB1 | todo | NONE | — | V1 root pin | b3d | V1 checkpoints after P rejected | MB1/MB1-B3D-05/ | PLAN-15, OWNER-GATED |
 | MB1-ADP-06 | MB1 | outline | STUB | R10 | Trusted-facts adapter that refuses MAIN/TESTNET/TESTNET4/SIGNET at compile time and start-up; it must deliver only batches that pass `CheckBatch` (O-34, O-58) | `chain/b3d_adapter` `B3dTrustedFactsAdapter::Create` (the start-up refusal is real; REGTEST is the stub; the compile-time refusal comes with the node link) | refusal tests; facts equal a block scan | MB1/MB1-ADP-06/ | T23, D8 |

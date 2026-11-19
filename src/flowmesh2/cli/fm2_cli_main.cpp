@@ -9,12 +9,14 @@
 #include <flowmesh2/cli/trust.h>
 #include <flowmesh2/core/action.h>
 #include <flowmesh2/core/market.h>
+#include <flowmesh2/core/native_withdrawal.h>
 #include <flowmesh2/netio/api_json.h>
 #include <flowmesh2/netio/genesis_doc.h>
 #include <flowmesh2/read/views.h>
 #include <key.h>
 #include <univalue.h>
 #include <util/fs.h>
+#include <util/strencodings.h>
 #include <util/translation.h>
 
 #include <arpa/inet.h>
@@ -57,6 +59,7 @@
  *   cancel --order HEX [...]                  cancel one order (the PLACE's action id)
  *   cancel-all [...]                          cancel every resting order of the account
  *   transfer --to HEX --asset NAME --amount ATOMS [...]
+ *   withdraw --amount ATOMS --destination-script HEX [...] (native regtest)
  *   resend --label L [--wait]                 post the exact stored bytes again (never re-signs)
  *   action --label L                          the verified status of an outbox action on every seat
  *   outbox                                    every outbox entry and what became of it
@@ -104,7 +107,8 @@ struct Options {
 
 const std::set<std::string> VALUE_OPTIONS{"--genesis", "--key", "--outbox", "--pins", "--seat", "--timeout-ms", "--wait-ms",
                                           "--account", "--market", "--side", "--price", "--lots", "--tif", "--max-delay", "--nonce",
-                                          "--label", "--order", "--to", "--asset", "--amount", "--channel", "--from", "--count", "--limit-ms"};
+                                          "--label", "--order", "--to", "--asset", "--amount", "--destination-script",
+                                          "--channel", "--from", "--count", "--limit-ms"};
 const std::set<std::string> FLAG_OPTIONS{"--wait", "--help", "-h"};
 
 //! ref_slot is this many slots below the highest verified head (never below the lowest), so one lagging seat cannot expire every action.
@@ -142,6 +146,7 @@ int Usage(std::string_view problem)
               << "               keygen | account | markets | status | state [--account HEX]\n"
               << "             | place --market BASE/QUOTE --side buy|sell --price TICKS --lots N [--tif gtc|ioc|post-only] [--max-delay N] [--nonce N] [--label L] [--wait] [--wait-ms N]\n"
               << "             | cancel --order HEX | cancel-all | transfer --to HEX --asset NAME --amount ATOMS\n"
+              << "             | withdraw --amount ATOMS --destination-script HEX\n"
               << "             | resend --label L [--wait] | action --label L | outbox\n"
               << "             | stream --channel slots|account|book|trades [--account HEX] [--market BASE/QUOTE] [--from CURSOR] [--count N] [--limit-ms N] [--seat i]\n";
     return EXIT_USAGE;
@@ -810,6 +815,33 @@ int CmdTransfer(const Options& opt, const Context& ctx, const ClientKey& key, Ou
     return Submit(opt, ctx, key, outbox, ActionKind::TRANSFER, *payload, std::move(extra));
 }
 
+int CmdWithdraw(const Options& opt, const Context& ctx, const ClientKey& key, Outbox& outbox)
+{
+    if (!ctx.genesis.b3_regtest_vault.has_value()) return Usage("withdraw requires a native B3 regtest genesis");
+    const std::optional<uint64_t> amount{ParseNumber(opt.Value("--amount"))};
+    if (!amount || *amount < static_cast<uint64_t>(MIN_NATIVE_WITHDRAWAL_ATOMS) ||
+        *amount > static_cast<uint64_t>(MAX_NATIVE_WITHDRAWAL_ATOMS)) {
+        return Usage("--amount must be between " + std::to_string(MIN_NATIVE_WITHDRAWAL_ATOMS) +
+                     " and " + std::to_string(MAX_NATIVE_WITHDRAWAL_ATOMS) + " B3 atoms");
+    }
+    const std::string script_hex{opt.Value("--destination-script")};
+    if (script_hex.size() > 2 * MAX_NATIVE_WITHDRAWAL_SCRIPT_BYTES || !IsHex(script_hex)) {
+        return Usage("--destination-script must be hex");
+    }
+    std::vector<unsigned char> script{ParseHex(script_hex)};
+    if (!NativeWithdrawalScriptSupported(script)) {
+        return Usage("--destination-script must encode a P2PKH, P2WPKH or P2TR payment");
+    }
+    const Result<std::vector<unsigned char>> payload{
+        EncodePayload(WithdrawPayload{AssetId::Native(), static_cast<Atoms>(*amount), std::move(script)})};
+    if (!payload.has_value()) return Fail(payload.error());
+    UniValue extra{UniValue::VOBJ};
+    extra.pushKV("asset", Str("B3"));
+    extra.pushKV("amount", U64(*amount));
+    extra.pushKV("destination_script", Str(script_hex));
+    return Submit(opt, ctx, key, outbox, ActionKind::WITHDRAW, *payload, std::move(extra));
+}
+
 int CmdResend(const Options& opt, const Context& ctx, Outbox& outbox)
 {
     const std::string label{opt.Value("--label")};
@@ -1061,5 +1093,6 @@ int main(int argc, char** argv)
     if (opt.command == "cancel") return CmdCancel(opt, *ctx, *key, **outbox);
     if (opt.command == "cancel-all") return CmdCancelAll(opt, *ctx, *key, **outbox);
     if (opt.command == "transfer") return CmdTransfer(opt, *ctx, *key, **outbox);
+    if (opt.command == "withdraw") return CmdWithdraw(opt, *ctx, *key, **outbox);
     return Usage("unknown command " + opt.command);
 }

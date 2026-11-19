@@ -56,7 +56,8 @@ CommitIdentity CommitOf(const SlotHeaderV2& header)
 
 SlotView::SlotView(CertifiedEnvelope envelope, const uint256& header_hash, StateRootsV0 roots, std::vector<OutcomeV2> outcomes,
                    MerkleTree outcome_tree, std::vector<AccountLeafV0> accounts, MerkleTree account_tree,
-                   std::map<ActionId, uint32_t> actions, std::map<OrderId, std::vector<FillRef>> fills)
+                   std::map<ActionId, uint32_t> actions, std::map<OrderId, std::vector<FillRef>> fills,
+                   std::vector<NativeWithdrawalEffect> withdrawals)
     : m_envelope{std::move(envelope)},
       m_header_hash{header_hash},
       m_roots{roots},
@@ -65,7 +66,8 @@ SlotView::SlotView(CertifiedEnvelope envelope, const uint256& header_hash, State
       m_accounts{std::move(accounts)},
       m_account_tree{std::move(account_tree)},
       m_actions{std::move(actions)},
-      m_fills{std::move(fills)}
+      m_fills{std::move(fills)},
+      m_withdrawals{std::move(withdrawals)}
 {
 }
 
@@ -126,7 +128,8 @@ Result<std::shared_ptr<const SlotView>> SlotView::Build(const state::HeadView& h
 
     return Ok(std::shared_ptr<const SlotView>{new SlotView{CertifiedEnvelope{header, cert}, head.HeaderHash(), *roots,
                                                            std::move(outcomes), std::move(outcome_tree), std::move(accounts),
-                                                           std::move(account_tree), std::move(actions), std::move(fills)}});
+                                                           std::move(account_tree), std::move(actions), std::move(fills),
+                                                           ledger.NativeWithdrawals()}});
 }
 
 Result<OutcomeWitness> SlotView::Outcome(uint32_t index) const

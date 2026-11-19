@@ -111,8 +111,9 @@ inline std::optional<ModernOutput> ViewAssetAwareOutput(const CTxOut& out,
             error = "DEX vault output is not active";
             return std::nullopt;
         }
-        if (IsFm2RegtestVault(*parsed, params) && !RecognizeFm2RegtestDeposit(*parsed, height, params)) {
-            error = "FlowMesh V2 regtest vault only accepts native B3 user deposits";
+        if (IsFm2RegtestVault(*parsed, params) && !RecognizeFm2RegtestDeposit(*parsed, height, params) &&
+            !RecognizeFm2RegtestVaultChange(*parsed, height, params)) {
+            error = "FlowMesh V2 regtest vault output is neither a native deposit nor canonical payout change";
             return std::nullopt;
         }
         break;

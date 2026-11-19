@@ -10,6 +10,7 @@
 #include <flowmesh2/core/amount.h>
 #include <flowmesh2/core/codes.h>
 #include <flowmesh2/core/facts.h>
+#include <flowmesh2/core/native_withdrawal.h>
 #include <flowmesh2/core/ids.h>
 #include <flowmesh2/core/params.h>
 #include <flowmesh2/core/result.h>
@@ -57,7 +58,8 @@
  * checks it once per slot, in phase 9):
  *   sum over accounts of (available + reserved) + pending + fees_held
  *     == deposits - effects                       (core/state_root.h)
- * In the outline effects and pending stay 0 (withdrawals are M2-LED-05).
+ * The native regtest slice uses effects for certified withdrawals and leaves
+ * the general pending reservation protocol to M2-LED-05.
  *
  * Accounts exist only after a deposit credits them (CreditDeposit), except
  * the two protocol accounts (seat pool, treasury), which Credit creates.
@@ -124,7 +126,7 @@ public:
      * chain is UNSUPPORTED_NETWORK, a structural error INVALID_INPUT, and a
      * profile that turns on an outline stub returns that stub's error.
      */
-    static Result<LedgerState> Create(const ProfileParams& profile);
+    static Result<LedgerState> Create(const ProfileParams& profile, bool native_withdrawals = false);
 
     // ---- Reads --------------------------------------------------------------
 
@@ -148,6 +150,8 @@ public:
     const TotalsMap& Totals() const { return m_totals; }
     //! All-zero for an asset the ledger has not seen.
     AssetTotals TotalsOf(const AssetId& asset) const;
+    bool NativeWithdrawalsEnabled() const { return m_native_withdrawals; }
+    const std::vector<NativeWithdrawalEffect>& NativeWithdrawals() const { return m_withdrawals; }
 
     /** The canonical commitment v0 leaf of `account` (core/account_leaf.h):
      * non-zero balances ascending, used nonces ascending, open orders.
@@ -221,11 +225,11 @@ public:
     //! One resting order fewer; INVALID_INPUT at zero or for an unknown account.
     Result<void> RemoveOpenOrder(const AccountId& account);
 
-    // ---- Stubs ----------------------------------------------------------------
+    //! Native regtest WITHDRAW debits available funds into a bounded, certified payout effect.
+    Result<OutcomeCode> RequestWithdrawal(const AccountId& account, const WithdrawPayload& withdrawal,
+                                          const ActionId& id = {});
 
-    //! WITHDRAW into a pending reservation with a capacity bound (TRD-21).
-    // TODO(rebirth:M2-LED-05) pending withdrawal reservation; conservation counts it in `pending`.
-    Result<void> RequestWithdrawal(const AccountId& account, const WithdrawPayload& withdrawal);
+    // ---- Stubs ----------------------------------------------------------------
     //! SPOT_TO_FUTURES and FUTURES_TO_SPOT cash transfers with a risk gate (TRD-13).
     // TODO(rebirth:M2-LED-06) spot/futures cash transfers.
     Result<void> TransferToFutures(const AccountId& account, const AssetId& asset, Atoms amount);
@@ -234,7 +238,8 @@ public:
     friend bool operator==(const LedgerState&, const LedgerState&) = default;
 
 private:
-    LedgerState(ProfileParams profile, AccountId seat_pool, AccountId treasury, NonceWindow empty_window);
+    LedgerState(ProfileParams profile, AccountId seat_pool, AccountId treasury, NonceWindow empty_window,
+                bool native_withdrawals);
 
     AccountState* FindMutable(const AccountId& account);
     void PutTotals(const AssetId& asset, const AssetTotals& totals);
@@ -246,6 +251,8 @@ private:
     AccountMap m_accounts;
     std::set<Outpoint> m_nullifiers;
     TotalsMap m_totals;
+    bool m_native_withdrawals;
+    std::vector<NativeWithdrawalEffect> m_withdrawals;
 };
 
 } // namespace flowmesh2::ledger

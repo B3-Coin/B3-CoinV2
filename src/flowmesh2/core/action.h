@@ -83,9 +83,8 @@ inline constexpr std::string_view ACTION_UNKNOWN_KIND{"unknown ActionV2 kind"};
 
 /** Action kinds. APPEND-ONLY registry, owner-protected; zero is never a
  * value. The order follows plan section 3.6 (PLACE, CANCEL, CANCEL_ALL,
- * WITHDRAW, TRANSFER, ...). PLACE, CANCEL, CANCEL_ALL and TRANSFER execute
- * (KindSupported); the others are refused before execution (WITHDRAW:
- * M2-LED-05, futures transfers: M2-LED-06).
+ * WITHDRAW, TRANSFER, ...). PLACE, CANCEL, CANCEL_ALL and TRANSFER execute.
+ * Native regtest also executes WITHDRAW. Futures transfers remain M2-LED-06.
  */
 enum class ActionKind : uint8_t {
     PLACE = 1,
@@ -118,8 +117,8 @@ std::string_view ToString(ActionKind kind);
 std::string_view ToString(Side side);
 std::string_view ToString(TimeInForce tif);
 
-//! True for the kinds the engine executes: PLACE, CANCEL, CANCEL_ALL and TRANSFER.
-bool KindSupported(ActionKind kind);
+//! True for the kinds the engine executes in the selected mode.
+bool KindSupported(ActionKind kind, bool native_withdrawals = false);
 
 namespace detail {
 template <class Enum>
@@ -215,8 +214,8 @@ struct TransferPayload {
 };
 
 /** WITHDRAW payload: asset | i64 amount | CompactSize-capped destination
- * script (at most MAX_WITHDRAW_SCRIPT_BYTES). It decodes; executing it is
- * M2-LED-05, and admission refuses the kind until then.
+ * script (at most MAX_WITHDRAW_SCRIPT_BYTES). Native regtest checks the
+ * narrower destination rules before issuing the payout effect.
  */
 struct WithdrawPayload {
     AssetId asset;

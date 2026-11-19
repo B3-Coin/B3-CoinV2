@@ -242,6 +242,31 @@ BOOST_AUTO_TEST_CASE(transfers_move_available_or_are_rejected)
     BOOST_CHECK(fx.BalanceOf("bob", RUSD) == (ledger::Balance{1'400, 0}));
 }
 
+BOOST_AUTO_TEST_CASE(native_withdrawal_debits_before_order_reservation)
+{
+    SlotFixture fx;
+    // The native mode differs in enabled actions; its empty commitment is the same.
+    fx.state = EngineState::Genesis(fx.profile, fx.markets, /*native_withdrawals=*/true).value();
+    const AccountId alice{KeyAccount("alice")};
+    const auto market{MarketM1()};
+    fx.Apply(fx.Inputs({fx.DepositBytes(alice, B3, market.base_atoms_per_lot, "native deposit")}, {}));
+    std::vector<unsigned char> destination(22, 0x42);
+    destination[0] = 0x00;
+    destination[1] = 0x14;
+    const Atoms withdrawal{MIN_NATIVE_WITHDRAWAL_ATOMS};
+    const auto request{fx.Sign(fx.Unsigned("alice", 1, ActionKind::WITHDRAW,
+                                           EncodePayload(WithdrawPayload{B3, withdrawal, destination}).value()), "alice")};
+    const auto sell{fx.Place("alice", 2, market, Side::SELL, TimeInForce::GTC, 100, 1)};
+    const SlotResult sealed{fx.Apply(fx.Inputs({}, {sell, request}))};
+    BOOST_CHECK(Outcome(sealed, request, fx).code == OutcomeCode::WITHDRAWAL_QUEUED);
+    BOOST_CHECK(DeltasOf(Outcome(sealed, request, fx)) == (Deltas{{{alice, B3}, {-withdrawal, 0}}}));
+    CheckRejected(Outcome(sealed, sell, fx), OutcomeCode::REJ_INSUFFICIENT_AVAILABLE, "trade after withdrawal");
+    BOOST_CHECK((fx.state.ledger.NativeWithdrawals() ==
+                 std::vector<NativeWithdrawalEffect>{{fx.IdOf(request).id, withdrawal, destination}}));
+    BOOST_CHECK(fx.UsedNonces("alice") == (std::vector<uint64_t>{1, 2}));
+    RequireOk(fx.state.ledger.CheckConservation(), "native custody conservation");
+}
+
 BOOST_AUTO_TEST_CASE(cancels_release_or_are_rejected)
 {
     SlotFixture fx;

@@ -1937,15 +1937,16 @@ each, each with a failing test first and an evidence bundle.
 | 2 | Finalized adapter demo feeder | `fm2d` derives parents from the prior tip and connects and pins each block in the synthetic dev log through `B3dFinalizedAdapter`. Default depth zero keeps existing demo files usable. The four-seat CTest runs at depth one: it certifies heartbeats without crediting the shallow deposit, advances the dev chain, trades with the credited balances and checks that the restarted seat catches up under the expected chain anchor. | Synthetic finality and fixed genesis seats for this demo. | `M7/M7-ADP-01/stage3-dev-feeder/` |
 | 3 | Native regtest VaultV2 deposit slice | The B3 node accepts explicit native B3 user deposits into a separate regtest vault after A2. `fm2d` pulls contiguous blocks through cookie-authenticated loopback RPC. B3 limits the feed to active blocks under its persisted finality pin and the configured depth. A seat checks the anchor and facts against its local feed before applying a peer's decision. | Owner-approved dedicated regtest vault, locked test coins, fixed genesis seats, depth 30 by default. | `MB1/MB1-B3D-01/20261119-native-vault/` and `MB1/MB1-B3D-01/20261119-native-vault-e2e/` |
 | 4 | Native regtest settlement slice | A3 accepts the type-8/version-2 MPA record only on the opt-in regtest chain. An export worker takes the latest sealed FlowMesh slot from a single pending view and writes its witness outside the agreement loop. B3 verifies the pinned seat quorum, signed native account and totals roots, exact deposit conservation, finalized anchor, and checkpoint sequence and parent. An incremental index keeps cumulative deposits and the checkpoint head by active branch. | One checkpoint per B3 block. Deposit-only, fixed test seats, complete bounded V0 account witnesses. | `MB1/MB1-B3D-02/20261119-native-settlement-final/` |
+| 5 | Native regtest VaultV2 withdrawals | A signed native action debits available balance and adds an immutable withdrawal effect to the certified totals commitment. B3 checks remaining liabilities plus cumulative effects against its indexed deposit prefix. Type-9/version-2 pays one exact receipt from finalized checkpoint custody, records it as paid, and carries locked change. A separate wallet input pays any miner fee. Disconnect discards only the orphaned receipt updates. | Fixed test authority, capped native amounts and effect count, explicit relay. | `MB1/MB1-B3D-03/` |
 
-### 18.1 Open after step 4
+### 18.1 Open after step 5
 
 - The synchronous b3d authority link (MB1-ADP-07): which validation hook calls
   `OnConnected`/`OnDisconnected` (ConnectTip/DisconnectTip) and which
   finality event calls `OnFinalized`; the owner gates it.
-- Withdrawal effects, mature rotating seat sets, and Merkle-sum exit proofs
-  remain separate from the regtest settlement witness. The regtest feed stops
-  on a pin or ancestry conflict.
+- Production withdrawal caps, pause rules, mature rotating seats and
+  Merkle-sum exit proofs remain open. The regtest feed stops on a pin or
+  ancestry conflict.
 - Warm checkpoint checks use the indexed prefix without rereading blocks.
   Startup and reindex rebuild from stored blocks. B0's production replay and
   large-history timing gates remain open, including inherited finality replay.

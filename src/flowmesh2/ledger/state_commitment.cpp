@@ -76,8 +76,9 @@ Result<StateRootsV0> CommitV0(const LedgerState& ledger, std::span<const MarketD
     roots.nullifiers = MerkleRoot(nullifiers);
 
     std::vector<uint256> totals;
-    totals.reserve(ledger.Totals().size());
+    totals.reserve(ledger.Totals().size() + !ledger.NativeWithdrawals().empty());
     for (const auto& [asset, asset_totals] : ledger.Totals()) totals.push_back(TotalsLeafV0{asset, asset_totals}.LeafValue());
+    if (!ledger.NativeWithdrawals().empty()) totals.push_back(NativeWithdrawalEffectsLeaf(ledger.NativeWithdrawals()));
     roots.totals = MerkleRoot(totals);
 
     return Ok(roots);

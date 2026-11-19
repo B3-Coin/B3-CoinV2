@@ -93,7 +93,7 @@ struct CoreState {
      * (GENESIS_ZERO_SEAT_SET) for a zero root.
      */
     static Result<CoreState> Genesis(const ProfileParams& profile, std::span<const MarketDescriptor> markets,
-                                     const uint256& seat_set_root);
+                                     const uint256& seat_set_root, bool native_withdrawals = false);
 
     //! The profile the state was created under (the ledger's).
     const ProfileParams& Profile() const { return engine.ledger.Profile(); }
@@ -269,7 +269,8 @@ Result<Candidate> ReexecuteOn(const engine::Engine& engine, const HeadView& pare
  * GenesisHeader propagate.
  */
 Result<HeadView> GenesisHead(const ProfileParams& profile, std::span<const MarketDescriptor> markets, const uint256& domain,
-                             const AuthorityVersion& authority, const Anchor& anchor, const FactCursor& facts_start);
+                             const AuthorityVersion& authority, const Anchor& anchor, const FactCursor& facts_start,
+                             bool native_withdrawals = false);
 
 } // namespace flowmesh2::state
 

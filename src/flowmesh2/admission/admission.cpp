@@ -14,7 +14,7 @@
 
 namespace flowmesh2::admission {
 
-Result<void> KindAdmissible(ActionKind kind)
+Result<void> KindAdmissible(ActionKind kind, bool native_withdrawals)
 {
     switch (kind) {
     case ActionKind::PLACE:
@@ -23,7 +23,8 @@ Result<void> KindAdmissible(ActionKind kind)
     case ActionKind::TRANSFER:
         return Ok();
     case ActionKind::WITHDRAW:
-        return Unsupported("M2-LED-05"); // TODO(rebirth:M2-LED-05) admit WITHDRAW once the ledger reserves withdrawals
+        if (native_withdrawals) return Ok();
+        return Unsupported("M2-LED-05"); // TODO(rebirth:M2-LED-05) general withdrawal reservation
     case ActionKind::SPOT_TO_FUTURES:
     case ActionKind::FUTURES_TO_SPOT:
         return Unsupported("M2-LED-06"); // TODO(rebirth:M2-LED-06) admit the spot/futures transfers with their risk gate
@@ -31,7 +32,7 @@ Result<void> KindAdmissible(ActionKind kind)
     return Error{ErrorCode::INVALID_INPUT, ADMISSION_KIND_UNREGISTERED};
 }
 
-bool PayloadAdmissible(const ActionV2& action)
+bool PayloadAdmissible(const ActionV2& action, bool native_withdrawals)
 {
     bool decodes{false};
     switch (action.kind) {
@@ -39,12 +40,12 @@ bool PayloadAdmissible(const ActionV2& action)
     case ActionKind::CANCEL: decodes = action.Cancel().has_value(); break;
     case ActionKind::CANCEL_ALL: decodes = action.CancelAll().has_value(); break;
     case ActionKind::TRANSFER: decodes = action.Transfer().has_value(); break;
-    case ActionKind::WITHDRAW:
+    case ActionKind::WITHDRAW: decodes = action.Withdraw().has_value(); break;
     case ActionKind::SPOT_TO_FUTURES:
     case ActionKind::FUTURES_TO_SPOT:
         return false;
     }
-    return decodes && engine::PhaseOf(action).has_value();
+    return decodes && engine::PhaseOf(action, native_withdrawals).has_value();
 }
 
 std::optional<Refusal> WindowRefusal(uint64_t ref_slot, uint16_t max_delay, uint64_t head_height, const ProfileParams& profile)
@@ -93,12 +94,14 @@ Result<std::unique_ptr<Admission>> Admission::Create(const ProfileParams& profil
     }
     const std::shared_ptr<const state::HeadView> head{owner.Head()};
     if (!head) return Error{ErrorCode::INVARIANT, ADMISSION_NO_HEAD};
-    return Ok(std::unique_ptr<Admission>{new Admission{profile, head->Header().domain, owner, read, pool, budget}});
+    return Ok(std::unique_ptr<Admission>{new Admission{profile, head->Header().domain, owner, read, pool, budget,
+                                                      head->State().engine.ledger.NativeWithdrawalsEnabled()}});
 }
 
 Admission::Admission(const ProfileParams& profile, const uint256& domain, const state::StateOwner& owner, const read::ReadService& read,
-                     ActionPool& pool, BudgetPolicy& budget)
-    : m_profile{profile}, m_domain{domain}, m_owner{owner}, m_read{read}, m_pool{pool}, m_budget{budget}
+                     ActionPool& pool, BudgetPolicy& budget, bool native_withdrawals)
+    : m_profile{profile}, m_domain{domain}, m_native_withdrawals{native_withdrawals},
+      m_owner{owner}, m_read{read}, m_pool{pool}, m_budget{budget}
 {
 }
 
@@ -206,11 +209,11 @@ Result<AdmissionReply> Admission::Evaluate(std::span<const unsigned char> frame,
         return Ok(Reply(AdmissionCode::MALFORMED, REASON_FRAME_MALFORMED));
     }
     if (action.domain != m_domain) return Ok(Reply(AdmissionCode::WRONG_DOMAIN, REASON_WRONG_DOMAIN));
-    if (const Result<void> kind{KindAdmissible(action.kind)}; !kind.has_value()) {
+    if (const Result<void> kind{KindAdmissible(action.kind, m_native_withdrawals)}; !kind.has_value()) {
         // TODO(rebirth:M2-LED-05) TODO(rebirth:M2-LED-06) each task makes its kind admissible.
         return Ok(Reply(AdmissionCode::UNSUPPORTED_KIND, kind.error().detail));
     }
-    if (!PayloadAdmissible(action)) return Ok(Reply(AdmissionCode::MALFORMED, REASON_PAYLOAD_MALFORMED));
+    if (!PayloadAdmissible(action, m_native_withdrawals)) return Ok(Reply(AdmissionCode::MALFORMED, REASON_PAYLOAD_MALFORMED));
     const ActionId id{action.Id()};
     const AccountId account_id{action.Account()};
     AdmissionReply reply;

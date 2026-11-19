@@ -52,6 +52,9 @@
 #include <node/flowmesh_vault_index.h>
 #include <node/flowmesh_checkpoint_index.h>
 #include <node/fm2_regtest_checkpoint.h>
+#ifdef B3_REGTEST_SETTLEMENT
+#include <node/fm2_regtest_payout.h>
+#endif
 #include <node/fn_seat_index.h>
 #include <node/finality_signature.h>
 #include <node/finality_tracker.h>
@@ -354,8 +357,9 @@ static bool HasRegtestCheckpoint(const CTransaction& tx)
     return node::FindFm2RegtestCheckpoint(tx) != nullptr;
 }
 
-static node::Fm2CheckpointResult CheckRegtestCheckpointAtParent(
-    Chainstate& chainstate, const CMpaRecord& record, const CBlockIndex& parent, std::string& error)
+static bool PrepareRegtestSettlementParent(
+    Chainstate& chainstate, const CBlockIndex& parent, std::optional<std::pair<int, uint256>>& finalized,
+    std::string& error)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     const auto& params{chainstate.m_chainman.GetConsensus()};
@@ -364,22 +368,64 @@ static node::Fm2CheckpointResult CheckRegtestCheckpointAtParent(
         auto& bridge{chainstate.ModernBridgeState()};
         if (!bridge.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent)) {
             error = "B3 bridge state for finality replay is unavailable";
-            return node::Fm2CheckpointResult::UNAVAILABLE;
+            return false;
         }
         bridge_index = &bridge.Index();
     }
     auto& finality{chainstate.ModernFinality()};
     if (!finality.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent, bridge_index)) {
         error = "B3 parent finality state is unavailable";
-        return node::Fm2CheckpointResult::UNAVAILABLE;
+        return false;
     }
     // Use the pin reconstructible from the candidate's parent. The local
     // persisted pin can survive removal of the certificate's carrier.
-    auto& checkpoints{chainstate.Fm2RegtestCheckpoints()};
-    if (!checkpoints.Sync(chainstate.m_chain, chainstate.m_blockman, params, parent, error)) {
+    finalized = finality.PinnedCheckpoint();
+    return chainstate.Fm2RegtestCheckpoints().Sync(chainstate.m_chain, chainstate.m_blockman, params, parent, error);
+}
+
+static node::Fm2CheckpointResult CheckRegtestCheckpointAtParent(
+    Chainstate& chainstate, const CMpaRecord& record, const CBlockIndex& parent, std::string& error)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    std::optional<std::pair<int, uint256>> finalized;
+    if (!PrepareRegtestSettlementParent(chainstate, parent, finalized, error)) {
         return node::Fm2CheckpointResult::UNAVAILABLE;
     }
-    return checkpoints.Check(record, parent, params, finality.PinnedCheckpoint(), error);
+    return chainstate.Fm2RegtestCheckpoints().Check(record, parent, chainstate.m_chainman.GetConsensus(), finalized, error);
+}
+
+static bool CheckRegtestPayoutAtParent(
+    Chainstate& chainstate, const CTransaction& tx, const CMpaRecord& record,
+    const std::vector<Coin>& prev_coins, CAmount fee, const CBlockIndex& parent,
+    const std::optional<std::pair<int, uint256>>& finalized, std::set<uint256>* block_claims,
+    std::vector<bool>& authorized_inputs, std::string& error)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto reference{modern::DecodeFm2RegtestPayout(record)};
+    if (!reference) {
+        error = "invalid VaultV2 payout reference";
+        return false;
+    }
+    const auto receipt{chainstate.Fm2RegtestCheckpoints().GetWithdrawal(reference->withdrawal)};
+    if (!receipt || receipt->checkpoint != reference->checkpoint) {
+        error = "VaultV2 withdrawal is missing or names the wrong issuing checkpoint";
+        return false;
+    }
+    if (receipt->paid || (block_claims && block_claims->contains(reference->withdrawal))) {
+        error = "VaultV2 withdrawal is already paid";
+        return false;
+    }
+    const auto* issuing_block{parent.GetAncestor(receipt->height)};
+    if (!finalized || finalized->first < receipt->height || !issuing_block || issuing_block->GetBlockHash() != receipt->blockhash) {
+        error = "VaultV2 withdrawal issuing checkpoint must be finalized on the parent chain";
+        return false;
+    }
+    if (!node::CheckFm2RegtestPayout(tx, prev_coins, fee, parent.nHeight + 1, chainstate.m_chainman.GetConsensus(),
+                                    *receipt, authorized_inputs, error)) {
+        return false;
+    }
+    if (block_claims) block_claims->insert(reference->withdrawal);
+    return true;
 }
 #endif
 
@@ -444,7 +490,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 #ifdef B3_REGTEST_SETTLEMENT
         // The checkpoint parent or the anchor's certificate may have moved.
         // Relayers can resubmit immediately against the new tip.
-        if (HasRegtestCheckpoint(tx)) return true;
+        if (HasRegtestCheckpoint(tx) || modern::FindFm2RegtestPayout(tx)) return true;
 #endif
 
         // The transaction must be final.
@@ -1587,9 +1633,23 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             tx.mpa.begin(), tx.mpa.end(), [](const CMpaRecord& record) {
                 return (record.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT &&
                         record.payload_version == modern::MPA_VERSION_V1) ||
-                       record.payload_type ==
-                           modern::MPA_TYPE_FLOWMESH_VAULT_PROOF;
+                       (record.payload_type == modern::MPA_TYPE_FLOWMESH_VAULT_PROOF &&
+                        record.payload_version == modern::MPA_VERSION_V1);
             })};
+#ifdef B3_REGTEST_SETTLEMENT
+        if (const CMpaRecord* payout{modern::FindFm2RegtestPayout(tx)}) {
+            std::string error;
+            const auto* parent{m_active_chainstate.m_chain.Tip()};
+            std::optional<std::pair<int, uint256>> finalized;
+            if (!parent || !PrepareRegtestSettlementParent(m_active_chainstate, *parent, finalized, error)) {
+                return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "fm2-regtest-payout-unavailable", error);
+            }
+            if (!CheckRegtestPayoutAtParent(m_active_chainstate, tx, *payout, modern_prevs, ws.m_base_fees, *parent, finalized,
+                                            nullptr, ws.m_flowmesh_vault_authorized, error)) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-fm2-regtest-payout", error);
+            }
+        } else
+#endif
         if (has_flowmesh_record) {
             const Consensus::Params& consensus{
                 m_active_chainstate.m_chainman.GetConsensus()};
@@ -4311,6 +4371,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     CAmount legacy_value_in = 0;
     CAmount legacy_value_out = 0;
     CAmount legacy_fn_integrated = 0;
+#ifdef B3_REGTEST_SETTLEMENT
+    std::set<uint256> payout_claims;
+    std::optional<std::pair<int, uint256>> payout_finalized;
+#endif
     int nInputs = 0;
     int64_t nSigOpsCost = 0;
     uint64_t legacy_sigops = 0;
@@ -4395,6 +4459,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     *fn_pod_issued_total += asset_effects.fn_pod_creations;
                 }
 
+#ifdef B3_REGTEST_SETTLEMENT
+                if (const CMpaRecord* payout{modern::FindFm2RegtestPayout(tx)}) {
+                    std::string error;
+                    if (payout_claims.empty() &&
+                        !PrepareRegtestSettlementParent(*this, *Assert(pindex->pprev), payout_finalized, error)) return state.Error(error);
+                    if (!CheckRegtestPayoutAtParent(*this, tx, *payout, asset_prevs, txfee, *pindex->pprev, payout_finalized,
+                                                    &payout_claims, flowmesh_vault_authorized, error)) {
+                        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-fm2-regtest-payout",
+                                      error + " in transaction " + tx.GetHash().ToString());
+                        break;
+                    }
+                } else
+#endif
                 if (Consensus::FlowMeshRulesActive(
                         pindex->nHeight, params.GetConsensus())) {
                     node::FlowMeshCheckpointTracker& checkpoint_tracker{

@@ -7,6 +7,7 @@
 
 #include <flowmesh2/core/account_leaf.h>
 #include <flowmesh2/core/certificate.h>
+#include <flowmesh2/core/native_withdrawal.h>
 #include <flowmesh2/core/state_root.h>
 
 #include <cstddef>
@@ -21,11 +22,12 @@ inline constexpr size_t REGTEST_CHECKPOINT_MIN_SEATS{4};
 inline constexpr size_t REGTEST_CHECKPOINT_MAX_SEATS{32};
 inline constexpr size_t REGTEST_CHECKPOINT_MAX_ACCOUNTS{256};
 
-/** Settlement witness for the deposit-only native B3 regtest vault.
+/** Settlement witness for the native B3 regtest vault.
  * Wire order: sequence, parent, fixed slot header, CompactSize-framed slot
  * certificate, five state roots, CompactSize count of (BLS key, PoP) pairs,
- * CompactSize count of individually CompactSize-framed account leaves.
- * The signed account tree authenticates every leaf in this bounded witness.
+ * CompactSize count of individually CompactSize-framed account leaves,
+ * then a capped withdrawal vector when nonempty. The signed state root
+ * authenticates the account witness and the cumulative withdrawal effects.
  */
 struct RegtestCheckpoint {
     uint64_t sequence{0};
@@ -35,6 +37,7 @@ struct RegtestCheckpoint {
     StateRootsV0 roots;
     std::vector<SeatRegistration> registrations;
     std::vector<AccountLeafV0> accounts;
+    std::vector<NativeWithdrawalEffect> withdrawals;
 
     //! Empty if the encoding would exceed a checkpoint bound.
     std::vector<unsigned char> Encode() const;
@@ -46,12 +49,16 @@ struct RegtestCheckpoint {
 //! Configure this digest on the B3 regtest node from the FlowMesh genesis and native vault.
 uint256 RegtestCheckpointAuthority(const uint256& vault_id, const uint256& domain, const uint256& seat_set_root);
 
-/** Verify the certificate, state roots, and complete native liability witness
- * with zero effects. The caller checks sequence, B3 ancestry and equality
- * with the deposit prefix for the certified facts cursor.
+struct RegtestCheckpointTotals {
+    Atoms liabilities;
+    Atoms effects;
+};
+
+/** Verify the certificate, native liabilities and cumulative effects.
+ * B3 checks branch ancestry, append-only effects and exact deposit conservation.
  */
-Result<Atoms> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const uint256& vault_id,
-                                      const uint256& expected_authority);
+Result<RegtestCheckpointTotals> VerifyRegtestCheckpoint(const RegtestCheckpoint& checkpoint, const uint256& vault_id,
+                                                       const uint256& expected_authority);
 
 } // namespace flowmesh2::verify
 

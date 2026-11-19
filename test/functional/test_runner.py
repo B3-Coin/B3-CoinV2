@@ -147,6 +147,7 @@ BASE_SCRIPTS = [
     'feature_flowmesh_release.py',
     'feature_flowmesh2_native_regtest.py',
     'feature_flowmesh2_native_regtest.py --settlement',
+    'feature_flowmesh2_native_regtest.py --withdrawals',
     'feature_flowmesh_network_policy.py',
     'feature_flowmesh_connect_rpc.py',
     'feature_flowmesh_client_connect.py',

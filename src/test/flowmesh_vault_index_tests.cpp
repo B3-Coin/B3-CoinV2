@@ -12,6 +12,7 @@
 #include <modern/asset_validation.h>
 #include <modern/chain_domain.h>
 #include <modern/fm2_regtest_vault.h>
+#include <modern/mpa.h>
 #include <node/flowmesh_checkpoint_index.h>
 #include <node/flowmesh_vault_index.h>
 #include <primitives/block.h>
@@ -312,8 +313,39 @@ BOOST_AUTO_TEST_CASE(fm2_regtest_vault_refuses_other_assets_change_and_v1_spends
     node::FlowMeshVaultAuthorization authorization;
     BOOST_CHECK(!node::CheckFlowMeshVaultTransaction(
         *spend, prev_coins, 34, A3, params, node::FlowMeshCheckpointIndex{}, authorization, error));
-    BOOST_CHECK_EQUAL(error, "FlowMesh V2 regtest vault has no spend rules");
+    BOOST_CHECK_EQUAL(error, "FlowMesh V2 regtest vault requires its own payout authorization");
     BOOST_CHECK(authorization.authorized_inputs.empty());
+}
+
+BOOST_AUTO_TEST_CASE(fm2_regtest_payout_mpa_is_a3_gated_and_change_needs_the_carrier)
+{
+    Consensus::Params params{Params()};
+    params.fm2_regtest_vault = true;
+    params.fm2_regtest_checkpoint_authority = Filled(0x51);
+    const auto change{modern::MakeFm2RegtestVaultChange(4'000, params)};
+    BOOST_REQUIRE(change.has_value());
+    BOOST_CHECK(!modern::RecognizeFm2RegtestVaultChange(*change, A3 - 1, params));
+    BOOST_CHECK(modern::RecognizeFm2RegtestVaultChange(*change, A3, params) == 4'000);
+    BOOST_CHECK(!modern::RecognizeFm2RegtestDeposit(*change, A3, params));
+
+    const auto source{Tx({CTxOut{5'000, CScript() << OP_TRUE}})};
+    const auto bare{Tx({*change}, {COutPoint{source->GetHash(), 0}})};
+    std::string error;
+    BOOST_CHECK(!modern::CheckTransactionMpa(*bare, params, A3, error));
+    BOOST_CHECK_EQUAL(error, "mpa-orphan-fm2-regtest-vault-change");
+
+    CMutableTransaction relay{*bare};
+    std::vector<unsigned char> payload(modern::FM2_REGTEST_PAYOUT_BYTES, 0x33);
+    relay.mpa = {{modern::MPA_TYPE_FLOWMESH_VAULT_PROOF, modern::FM2_REGTEST_PAYOUT_VERSION, payload}};
+    BOOST_CHECK(!modern::CheckTransactionMpa(CTransaction{relay}, params, A3 - 1, error));
+    BOOST_CHECK_EQUAL(error, "mpa-inactive-type");
+    BOOST_CHECK(modern::CheckTransactionMpa(CTransaction{relay}, params, A3, error));
+    relay.mpa[0].payload.pop_back();
+    BOOST_CHECK(!modern::CheckTransactionMpa(CTransaction{relay}, params, A3, error));
+    BOOST_CHECK_EQUAL(error, "mpa-invalid-fm2-regtest-payout-carrier");
+    params.fm2_regtest_checkpoint_authority.reset();
+    BOOST_CHECK(!modern::CheckTransactionMpa(CTransaction{relay}, params, A3, error));
+    BOOST_CHECK_EQUAL(error, "mpa-inactive-type");
 }
 
 BOOST_AUTO_TEST_CASE(strict_block_order_and_same_block_children)

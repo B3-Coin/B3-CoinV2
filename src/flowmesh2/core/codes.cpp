@@ -10,7 +10,7 @@
 namespace flowmesh2 {
 namespace {
 
-constexpr std::array<CodeInfo<OutcomeCode>, 22> OUTCOME_CODES{{
+constexpr std::array<CodeInfo<OutcomeCode>, 24> OUTCOME_CODES{{
     {OutcomeCode::DEPOSIT_CREDITED, "DEPOSIT_CREDITED", false},
     {OutcomeCode::RESTING, "RESTING", false},
     {OutcomeCode::FILLED, "FILLED", false},
@@ -19,6 +19,7 @@ constexpr std::array<CodeInfo<OutcomeCode>, 22> OUTCOME_CODES{{
     {OutcomeCode::CANCELLED, "CANCELLED", false},
     {OutcomeCode::TRANSFERRED, "TRANSFERRED", false},
     {OutcomeCode::FEES_DISTRIBUTED, "FEES_DISTRIBUTED", false},
+    {OutcomeCode::WITHDRAWAL_QUEUED, "WITHDRAWAL_QUEUED", false},
     {OutcomeCode::REJ_INSUFFICIENT_AVAILABLE, "REJ_INSUFFICIENT_AVAILABLE", true},
     {OutcomeCode::REJ_UNKNOWN_MARKET, "REJ_UNKNOWN_MARKET", true},
     {OutcomeCode::REJ_UNKNOWN_ORDER, "REJ_UNKNOWN_ORDER", true},
@@ -32,6 +33,7 @@ constexpr std::array<CodeInfo<OutcomeCode>, 22> OUTCOME_CODES{{
     {OutcomeCode::REJ_BAD_PARAMS, "REJ_BAD_PARAMS", true},
     {OutcomeCode::REJ_UNKNOWN_ASSET, "REJ_UNKNOWN_ASSET", true},
     {OutcomeCode::REJ_NO_RECIPIENT, "REJ_NO_RECIPIENT", true},
+    {OutcomeCode::REJ_WITHDRAWAL_CAP, "REJ_WITHDRAWAL_CAP", true},
     {OutcomeCode::REJ_RESIDUAL_CROSS_UNSUPPORTED, "REJ_RESIDUAL_CROSS_UNSUPPORTED", true},
 }};
 

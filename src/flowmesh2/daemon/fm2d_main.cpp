@@ -230,6 +230,7 @@ private:
             return Error{ErrorCode::OVERSIZE, "too many accounts for the regtest checkpoint witness"};
         }
         const std::span<const AccountLeafV0> leaves{view.AccountLeaves()};
+        const auto withdrawals{view.NativeWithdrawals()};
         const verify::RegtestCheckpoint checkpoint{
             .sequence = 1,
             .parent = uint256{},
@@ -238,9 +239,10 @@ private:
             .roots = view.Roots(),
             .registrations = m_registrations,
             .accounts = {leaves.begin(), leaves.end()},
+            .withdrawals = {withdrawals.begin(), withdrawals.end()},
         };
-        const Result<Atoms> liability{verify::VerifyRegtestCheckpoint(checkpoint, m_vault, m_authority)};
-        if (!liability.has_value()) return liability.error();
+        const auto totals{verify::VerifyRegtestCheckpoint(checkpoint, m_vault, m_authority)};
+        if (!totals.has_value()) return totals.error();
         const std::vector<unsigned char> proof{checkpoint.Encode()};
         if (proof.empty()) return Error{ErrorCode::OVERSIZE, "regtest checkpoint witness exceeds the wire limit"};
 
@@ -250,7 +252,8 @@ private:
         artifact.pushKV("anchor_height", UniValue{static_cast<uint64_t>(view.Header().anchor.height)});
         artifact.pushKV("anchor_hash", UniValue{view.Header().anchor.hash.GetHex()});
         artifact.pushKV("facts_height", UniValue{static_cast<uint64_t>(view.Header().facts_to.height)});
-        artifact.pushKV("liability_atoms", UniValue{*liability});
+        artifact.pushKV("liability_atoms", UniValue{totals->liabilities});
+        artifact.pushKV("withdrawal_atoms", UniValue{totals->effects});
         artifact.pushKV("proof", UniValue{netio::ToHex(proof)});
         if (!WriteCheckpoint(m_path, artifact.write() + "\n")) {
             return Error{ErrorCode::STORAGE_FATAL, "could not publish the regtest checkpoint file"};

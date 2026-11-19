@@ -145,19 +145,15 @@ struct Refusal {
     friend bool operator==(const Refusal&, const Refusal&) = default;
 };
 
-/** A2 kind rule: Ok for PLACE, CANCEL, CANCEL_ALL and TRANSFER (exactly
- * KindSupported); Unsupported with the task ID for WITHDRAW (M2-LED-05),
- * SPOT_TO_FUTURES and FUTURES_TO_SPOT (M2-LED-06); INVALID_INPUT for an
- * unregistered kind.
+/** The A2 kind rule follows KindSupported for the selected mode.
+ * M2-LED-05 and M2-LED-06 identify the typed unsupported results.
  */
-Result<void> KindAdmissible(ActionKind kind);
+Result<void> KindAdmissible(ActionKind kind, bool native_withdrawals = false);
 
 /** A2 payload rule, the validity predicate's (engine ValidateSlotInputs step
- * 8): a supported kind's payload decodes exactly (ActionV2::Place, Cancel,
- * CancelAll or Transfer) and engine::PhaseOf accepts the action. False for
- * every other kind.
+ * 8): a supported kind's payload decodes exactly and engine::PhaseOf accepts the action.
  */
-bool PayloadAdmissible(const ActionV2& action);
+bool PayloadAdmissible(const ActionV2& action, bool native_withdrawals = false);
 
 /** A6 against the slot after `head_height`, in this order: BAD_EXPIRY
  * unless MaxDelayValid; REF_SLOT_AHEAD if ref_slot > head_height; EXPIRED
@@ -228,7 +224,7 @@ private:
     };
 
     Admission(const ProfileParams& profile, const uint256& domain, const state::StateOwner& owner, const read::ReadService& read,
-              ActionPool& pool, BudgetPolicy& budget);
+              ActionPool& pool, BudgetPolicy& budget, bool native_withdrawals);
 
     Result<AdmissionReply> Evaluate(std::span<const unsigned char> frame, Attempt& attempt);
     //! A1 and A2 for a frame whose kind byte is unknown.
@@ -240,6 +236,7 @@ private:
 
     const ProfileParams m_profile;
     const uint256 m_domain;
+    const bool m_native_withdrawals;
     const state::StateOwner& m_owner;
     const read::ReadService& m_read;
     ActionPool& m_pool;

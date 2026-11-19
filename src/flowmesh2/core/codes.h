@@ -39,6 +39,7 @@ enum class OutcomeCode : uint16_t {
     CANCELLED = 6,
     TRANSFERRED = 7,
     FEES_DISTRIBUTED = 8,
+    WITHDRAWAL_QUEUED = 9,
 
     REJ_INSUFFICIENT_AVAILABLE = 64,
     REJ_UNKNOWN_MARKET = 65,
@@ -53,6 +54,7 @@ enum class OutcomeCode : uint16_t {
     REJ_BAD_PARAMS = 74,
     REJ_UNKNOWN_ASSET = 75,
     REJ_NO_RECIPIENT = 76,
+    REJ_WITHDRAWAL_CAP = 77,
 
     //! Same-slot opposite GTC residuals that still cross (D4 tie-break not
     //! ruled; task M3-ENG-02). The reservation is released.

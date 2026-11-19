@@ -12,9 +12,12 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 class CBlock;
 class CBlockIndex;
@@ -22,6 +25,7 @@ class CChain;
 class CTransaction;
 struct CMpaRecord;
 namespace Consensus { struct Params; }
+namespace flowmesh2 { struct NativeWithdrawalEffect; }
 namespace node {
 class BlockManager;
 
@@ -33,6 +37,22 @@ struct Fm2RegtestCheckpointHead {
     int height;
     uint256 blockhash;
     CAmount liabilities;
+};
+
+struct Fm2RegtestPaidWithdrawal {
+    uint256 txid;
+    int height;
+    uint256 blockhash;
+};
+
+struct Fm2RegtestWithdrawalReceipt {
+    uint256 checkpoint;
+    int height;
+    uint256 blockhash;
+    uint32_t anchor_height;
+    CAmount amount;
+    std::vector<unsigned char> script;
+    std::optional<Fm2RegtestPaidWithdrawal> paid;
 };
 
 enum class Fm2CheckpointResult { OK, INVALID, UNAVAILABLE };
@@ -49,6 +69,8 @@ public:
     bool Append(const CBlock& block, const CBlockIndex& index, const Consensus::Params& params, std::string& error)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::optional<Fm2RegtestCheckpointHead> Head() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    std::optional<Fm2RegtestWithdrawalReceipt> GetWithdrawal(const uint256& id) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    std::optional<Fm2RegtestWithdrawalReceipt> FindWithdrawal(const uint256& id) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     Fm2CheckpointResult Check(const CMpaRecord& record, const CBlockIndex& parent, const Consensus::Params& params,
                               const std::optional<std::pair<int, uint256>>& finalized, std::string& error) const
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -59,8 +81,13 @@ private:
         CAmount deposits;
     };
     CAmount DepositsThrough(int height, const Consensus::Params& params) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool MatchesWithdrawalPrefix(std::span<const flowmesh2::NativeWithdrawalEffect> effects) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::deque<Mark> m_marks GUARDED_BY(cs_main);
     std::deque<Fm2RegtestCheckpointHead> m_checkpoints GUARDED_BY(cs_main);
+    std::map<uint256, Fm2RegtestWithdrawalReceipt> m_withdrawals GUARDED_BY(cs_main);
+    std::vector<uint256> m_effect_order GUARDED_BY(cs_main);
+    std::vector<uint256> m_paid_order GUARDED_BY(cs_main);
 };
 } // namespace node
 

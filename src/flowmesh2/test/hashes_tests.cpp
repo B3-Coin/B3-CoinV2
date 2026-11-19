@@ -83,6 +83,7 @@ const PinnedTag PINNED_TAGS[]{
     {HashTag::AGREEMENT, 30, "B3/FM2/AGREEMENT", "8341e1670c965b3482fbdfe1cad9c2df61706f6b350a6f41d44791c63bde1fd4"},
     {HashTag::MESH_SESSION, 31, "B3/FM2/MESH_SESSION", "ac77e623d10d712cb5f0be8a633deb92d4f53a58c2a4695a7177e111a2b6940e"},
     {HashTag::MESH_ENDPOINT, 32, "B3/FM2/MESH_ENDPOINT", "082120dc77caca0808446a461b9284ce1d4daa3aafd7be9c51dfb8701c151efd"},
+    {HashTag::NATIVE_WITHDRAWAL_EFFECTS, 33, "B3/FM2/NATIVE_WITHDRAWAL_EFFECTS", "5e1944111750d19f9d5efb6e73a8e868dc8acc054a088f54bed840886e277d98"},
 };
 
 bool ScannedSuffix(const std::filesystem::path& path)
@@ -163,10 +164,10 @@ BOOST_AUTO_TEST_CASE(tags_unique_prefixed_and_distinct)
 BOOST_AUTO_TEST_CASE(unknown_tags_are_refused)
 {
     BOOST_CHECK(!IsKnown(static_cast<HashTag>(0)));
-    BOOST_CHECK(!IsKnown(static_cast<HashTag>(33)));
+    BOOST_CHECK(!IsKnown(static_cast<HashTag>(34)));
     BOOST_CHECK(!IsKnown(static_cast<HashTag>(255)));
     BOOST_CHECK(TagText(static_cast<HashTag>(0)).empty());
-    BOOST_CHECK(TagText(static_cast<HashTag>(33)).empty());
+    BOOST_CHECK(TagText(static_cast<HashTag>(34)).empty());
 }
 
 BOOST_AUTO_TEST_CASE(tagged_matches_the_bip340_definition)

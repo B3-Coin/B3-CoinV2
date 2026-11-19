@@ -594,7 +594,8 @@ bool CheckFlowMeshVaultTransaction(
 
     const CMpaRecord* proof_record{nullptr};
     for (const CMpaRecord& record : tx.mpa) {
-        if (record.payload_type != modern::MPA_TYPE_FLOWMESH_VAULT_PROOF) {
+        if (record.payload_type != modern::MPA_TYPE_FLOWMESH_VAULT_PROOF ||
+            record.payload_version != modern::MPA_VERSION_V1) {
             continue;
         }
         if (proof_record != nullptr) {
@@ -624,7 +625,7 @@ bool CheckFlowMeshVaultTransaction(
         if (view->policy_type ==
             static_cast<uint16_t>(modern::PolicyType::DEX_VAULT)) {
             if (modern::IsFm2RegtestVault(*view, params)) {
-                error = "FlowMesh V2 regtest vault has no spend rules";
+                error = "FlowMesh V2 regtest vault requires its own payout authorization";
                 return false;
             }
             const auto vault_params{modern::ParseVaultParams(view->policy_params)};
@@ -1044,7 +1045,8 @@ bool FlowMeshCheckpointIndex::VerifyRecords(
             continue;
         }
 
-        if (mpa.payload_type != modern::MPA_TYPE_FLOWMESH_VAULT_PROOF) {
+        if (mpa.payload_type != modern::MPA_TYPE_FLOWMESH_VAULT_PROOF ||
+            mpa.payload_version != modern::MPA_VERSION_V1) {
             continue;
         }
         if (tx.IsCoinBase()) {

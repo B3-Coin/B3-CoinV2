@@ -4,6 +4,7 @@
 
 #include <flowmesh2/ledger/ledger.h>
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -94,19 +95,22 @@ Result<void> CheckConservation(const AccountMap& accounts, const TotalsMap& tota
     return Ok();
 }
 
-LedgerState::LedgerState(ProfileParams profile, AccountId seat_pool, AccountId treasury, NonceWindow empty_window)
-    : m_profile{std::move(profile)}, m_seat_pool{seat_pool}, m_treasury{treasury}, m_empty_window{std::move(empty_window)}
+LedgerState::LedgerState(ProfileParams profile, AccountId seat_pool, AccountId treasury, NonceWindow empty_window,
+                         bool native_withdrawals)
+    : m_profile{std::move(profile)}, m_seat_pool{seat_pool}, m_treasury{treasury}, m_empty_window{std::move(empty_window)},
+      m_native_withdrawals{native_withdrawals}
 {
 }
 
-Result<LedgerState> LedgerState::Create(const ProfileParams& profile)
+Result<LedgerState> LedgerState::Create(const ProfileParams& profile, bool native_withdrawals)
 {
     const Result<void> valid{Validate(profile)};
     if (!valid.has_value()) return valid.error();
     Result<NonceWindow> window{NonceWindow::Create(profile.nonce_window)};
     if (!window.has_value()) return window.error();
     const uint256 profile_hash{ProfileHash(profile)};
-    return Ok(LedgerState{profile, SeatPoolAccount(profile_hash), TreasuryAccount(profile_hash), std::move(window).value()});
+    return Ok(LedgerState{profile, SeatPoolAccount(profile_hash), TreasuryAccount(profile_hash), std::move(window).value(),
+                          native_withdrawals});
 }
 
 bool LedgerState::IsProtocolAccount(const AccountId& account) const
@@ -331,9 +335,32 @@ Result<void> LedgerState::RemoveOpenOrder(const AccountId& account)
     return Ok();
 }
 
-Result<void> LedgerState::RequestWithdrawal(const AccountId&, const WithdrawPayload&)
+Result<OutcomeCode> LedgerState::RequestWithdrawal(const AccountId& account, const WithdrawPayload& withdrawal,
+                                                    const ActionId& id)
 {
-    return NotImplemented("M2-LED-05"); // TODO(rebirth:M2-LED-05)
+    if (!m_native_withdrawals) return NotImplemented("M2-LED-05"); // TODO(rebirth:M2-LED-05) general withdrawal reservation
+    AccountState* sender{FindMutable(account)};
+    if (!sender) return UnknownAccount();
+    NativeWithdrawalEffect effect{id.id, withdrawal.amount, withdrawal.destination_script};
+    if (IsProtocolAccount(account) || withdrawal.asset != AssetId::Native() || !effect.IsCanonical()) {
+        return Ok(OutcomeCode::REJ_BAD_PARAMS);
+    }
+    const Balance before{sender->BalanceOf(withdrawal.asset)};
+    if (before.available < withdrawal.amount) return Ok(OutcomeCode::REJ_INSUFFICIENT_AVAILABLE);
+    if (m_withdrawals.size() >= MAX_NATIVE_WITHDRAWAL_EFFECTS) return Ok(OutcomeCode::REJ_WITHDRAWAL_CAP);
+    if (std::any_of(m_withdrawals.begin(), m_withdrawals.end(),
+                    [&](const NativeWithdrawalEffect& prior) { return prior.id == effect.id; })) {
+        return Ok(OutcomeCode::REJ_BAD_PARAMS);
+    }
+    AssetTotals totals{TotalsOf(withdrawal.asset)};
+    const Result<Atoms> effects{AddAtoms(totals.effects, withdrawal.amount)};
+    if (!effects.has_value()) return effects.error();
+
+    m_withdrawals.push_back(std::move(effect));
+    PutBalance(*sender, withdrawal.asset, Balance{before.available - withdrawal.amount, before.reserved});
+    totals.effects = *effects;
+    PutTotals(withdrawal.asset, totals);
+    return Ok(OutcomeCode::WITHDRAWAL_QUEUED);
 }
 
 Result<void> LedgerState::TransferToFutures(const AccountId&, const AssetId&, Atoms)
