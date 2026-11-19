@@ -89,9 +89,17 @@ bool FnSeatIndex::VerifyBlock(const CBlock& block, const int height,
         return false;
     }
 
-    // Candidate validation is all-or-nothing: only these scratch maps change.
-    auto scratch_by_outpoint{m_by_outpoint};
-    auto scratch_owner_of_key{m_owner_of_key};
+    // Copy live state only when a transaction actually changes seat ownership.
+    // Ordinary blocks still check every input and carrier for seat activity.
+    decltype(m_by_outpoint) scratch_by_outpoint;
+    decltype(m_owner_of_key) scratch_owner_of_key;
+    bool have_scratch{false};
+    const auto prepare_scratch = [&] {
+        if (have_scratch) return;
+        scratch_by_outpoint = m_by_outpoint;
+        scratch_owner_of_key = m_owner_of_key;
+        have_scratch = true;
+    };
     std::vector<FnSeatRecord> removed_from_parent;
     std::vector<FnSeatRecord> created_in_order;
 
@@ -99,9 +107,11 @@ bool FnSeatIndex::VerifyBlock(const CBlock& block, const int height,
         // Frozen ordering: all spends in this transaction release their live
         // seats before any output attempts to claim a BLS key.
         for (const CTxIn& input : tx->vin) {
-            const auto seat{scratch_by_outpoint.find(input.prevout)};
-            if (seat == scratch_by_outpoint.end()) continue;
+            const auto& live{have_scratch ? scratch_by_outpoint : m_by_outpoint};
+            const auto seat{live.find(input.prevout)};
+            if (seat == live.end()) continue;
             const FnSeatRecord removed{seat->second};
+            prepare_scratch();
             const auto key_owner{scratch_owner_of_key.find(removed.bls_pubkey)};
             if (key_owner == scratch_owner_of_key.end() ||
                 key_owner->second != removed.outpoint) {
@@ -109,7 +119,7 @@ bool FnSeatIndex::VerifyBlock(const CBlock& block, const int height,
                 return false;
             }
             scratch_owner_of_key.erase(key_owner);
-            scratch_by_outpoint.erase(seat);
+            scratch_by_outpoint.erase(removed.outpoint);
             // A seat created earlier in this same block is temporary state,
             // not a removal from the parent snapshot.
             if (m_by_outpoint.contains(removed.outpoint)) {
@@ -123,6 +133,7 @@ bool FnSeatIndex::VerifyBlock(const CBlock& block, const int height,
             return false;
         }
         for (const modern::VerifiedFlowMeshSeatBinding& binding : bindings) {
+            prepare_scratch();
             const COutPoint outpoint{tx->GetHash(), binding.output_index};
             if (scratch_by_outpoint.contains(outpoint)) {
                 error = "duplicate FlowMesh FN-seat outpoint";
@@ -174,6 +185,10 @@ bool FnSeatIndex::ConnectBlock(const FnSeatBlockDelta& delta,
     if (!m_history.empty() && delta.height != m_history.back().height + 1) {
         error = "non-contiguous FlowMesh FN-seat block delta";
         return false;
+    }
+    if (delta.removed.empty() && delta.added.empty()) {
+        m_history.push_back(delta); // Empty blocks are still exact snapshot anchors.
+        return true;
     }
 
     const bool was_ready{m_by_outpoint.size() >= 4};
@@ -232,6 +247,11 @@ bool FnSeatIndex::DisconnectBlock(const int height, const uint256& block_hash,
         return false;
     }
     const FnSeatBlockDelta& delta{m_history.back()};
+    if (delta.removed.empty() && delta.added.empty()) {
+        m_snapshots.erase(block_hash);
+        m_history.pop_back();
+        return true;
+    }
     const bool was_ready{m_by_outpoint.size() >= 4};
     auto previous_by_outpoint{m_by_outpoint};
     auto previous_owner_of_key{m_owner_of_key};

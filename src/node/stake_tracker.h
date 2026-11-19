@@ -12,8 +12,12 @@
 #include <primitives/transaction.h>
 #include <uint256.h>
 
+#include <cstdint>
+#include <deque>
 #include <map>
+#include <optional>
 #include <utility>
+#include <vector>
 
 class CBlockIndex;
 class CChain;
@@ -27,15 +31,9 @@ class BlockManager;
  * ACTIVE weight `w` and the total ACTIVE weight `W` without scanning the
  * UTXO set per block.
  *
- * Derived state with a deliberately simple V1 recovery model:
- *  - the common path is incremental: BlockConnected() applies one block's
- *    STAKE creations and spends when the tracker is synced to its parent;
- *  - any other event (restart, reorg via BlockDisconnected(), a gap) marks
- *    the tracker dirty, and the next Sync() rebuilds by walking the active
- *    chain's modern-era blocks from H+1 to the tip.
- * REVISABLE_BEFORE_MAINNET: the full-walk rebuild is O(modern span) block
- * reads — fine for the corridor era and early modern span; a persisted
- * registry snapshot is the recorded follow-up before the span grows large.
+ * Record only the STAKE entries each block created or spent. A disconnect
+ * in the retained history reverses those entries directly. Cold starts and
+ * gaps beyond the retained suffix rebuild from the modern block files.
  *
  * Maturity is not tracker state: records carry their creation height and
  * ACTIVE-vs-PENDING is evaluated per query against the evaluation height
@@ -64,10 +62,14 @@ public:
     //! (the next Sync() rebuilds).
     void BlockConnected(const CBlock& block, const CBlockIndex& index, const Consensus::Params& params);
 
-    //! A disconnect (reorg) invalidates incremental state: rebuild lazily.
+    //! Undo a matching tip from the retained suffix, or mark an older gap dirty.
+    void BlockDisconnected(const CBlockIndex& index);
     void MarkDirty() { m_dirty = true; }
 
     bool Synced(const uint256& tip_hash) const { return !m_dirty && m_synced_tip == tip_hash; }
+    uint64_t Rebuilds() const { return m_rebuilds; }
+    uint64_t BlocksRead() const { return m_blocks_read; }
+    uint64_t UndoDisconnects() const { return m_undo_disconnects; }
 
     //! {w, W}: the validator's aggregated ACTIVE weight and the total ACTIVE
     //! weight, both evaluated at `eval_height` (the height of the block being
@@ -88,14 +90,25 @@ private:
         int creation_height{0};
     };
 
+    struct Undo {
+        uint256 hash;
+        // Null previous entry means an insertion. Undo in reverse execution
+        // order so a stake created and spent in the same block disappears.
+        std::vector<std::pair<COutPoint, std::optional<Entry>>> changes;
+    };
+
     //! Apply one modern-era block: spends first (a transaction can never
     //! spend an output created later in the same block), then creations.
-    void ApplyBlock(const CBlock& block, int height);
+    void ApplyBlock(const CBlock& block, const CBlockIndex& index, const Consensus::Params& params);
 
     std::map<COutPoint, Entry> m_stakes;
+    std::deque<Undo> m_undo;
     uint256 m_synced_tip{};
     int m_synced_height{-1};
     bool m_dirty{true};
+    uint64_t m_rebuilds{0};
+    uint64_t m_blocks_read{0};
+    uint64_t m_undo_disconnects{0};
 };
 
 } // namespace node

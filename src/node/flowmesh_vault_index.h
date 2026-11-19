@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -156,12 +157,12 @@ public:
     std::optional<CAmount> WithdrawalCapacityAt(
         const flowmesh::VaultId& vault_id, const modern::AssetId& asset,
         const CBlockIndex& anchor) const;
-    const std::vector<FlowMeshVaultBlockDelta>& History() const { return m_history; }
+    const std::deque<FlowMeshVaultBlockDelta>& History() const { return m_history; }
 
 private:
     std::map<COutPoint, FlowMeshVaultRecord> m_live;
     std::map<flowmesh::VaultId, FlowMeshMarketRecord> m_markets;
-    std::vector<FlowMeshVaultBlockDelta> m_history;
+    std::deque<FlowMeshVaultBlockDelta> m_history;
 };
 
 /** Active-chain A3 replay/undo driver. */

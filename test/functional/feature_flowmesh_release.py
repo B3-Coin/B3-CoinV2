@@ -133,10 +133,11 @@ class FlowMeshReleaseTest(BitcoinTestFramework):
             node.syncwithvalidationinterfacequeue()
         assert all(pool == pools[0] for pool in pools)
 
-    def start_pos(self):
+    def start_pos(self, nodes=None):
         if self.pos_running:
             return
-        for node in self.nodes:
+        self.pos_nodes = self.nodes if nodes is None else nodes
+        for node in self.pos_nodes:
             result = node.startstaking()
             assert_equal(result["running"], True)
             assert_equal(result["finality_signing"], True)
@@ -145,27 +146,31 @@ class FlowMeshReleaseTest(BitcoinTestFramework):
     def stop_pos(self):
         if not self.pos_running:
             return
-        for node in self.nodes:
+        for node in self.pos_nodes:
             assert_equal(node.stopstaking()["running"], False)
         self.pos_running = False
 
-    def mine_pos_blocks(self, count, allow_overshoot=False):
+    def mine_pos_blocks(self, count, allow_overshoot=False, *, continuous=False, nodes=None):
         """Advance modern PoS with four live signers.
 
         Activation-boundary callers require an exact stop. Later custody
         callers may allow a concurrently completed extra block and derive the
-        actual transaction height from the connected transaction.
+        actual transaction height from the connected transaction. A history
+        run leaves signers running between clock steps and syncs all four
+        participating nodes before advancing the clock again.
         """
-        target_height = self.nodes[0].getblockcount() + count
-        while self.nodes[0].getblockcount() < target_height:
-            self.start_pos()
-            old_height = self.nodes[0].getblockcount()
+        participants = self.nodes if nodes is None else nodes
+        producer = participants[0]
+        target_height = producer.getblockcount() + count
+        while producer.getblockcount() < target_height:
+            self.start_pos(participants)
+            old_height = producer.getblockcount()
             deadline = time.time() + 60
-            while self.nodes[0].getblockcount() == old_height:
+            while producer.getblockcount() == old_height:
                 if time.time() >= deadline:
                     raise AssertionError("Modern PoS did not produce a block")
                 schedules = []
-                for node in self.nodes:
+                for node in participants:
                     staking = node.getstakinginfo()["staking"]
                     if staking["running"] and "next_block_time" in staking:
                         schedules.append(staking["next_block_time"])
@@ -178,12 +183,13 @@ class FlowMeshReleaseTest(BitcoinTestFramework):
                 # harness. Give the selected round time a chance to produce
                 # before advancing again, or several rounds can become due at
                 # once and cross an activation boundary.
-                time.sleep(0.5)
+                time.sleep(0.25 if continuous else 0.5)
             # Freeze production before synchronization so activation-boundary
             # setup can always target the next block exactly.
-            self.stop_pos()
-            self.sync_blocks(timeout=120)
-            new_height = self.nodes[0].getblockcount()
+            if not continuous or producer.getblockcount() >= target_height:
+                self.stop_pos()
+            self.sync_blocks(nodes=participants, timeout=120, wait=0.025 if continuous else 1)
+            new_height = producer.getblockcount()
             if (new_height <= old_height or
                     (not allow_overshoot and new_height > target_height)):
                 raise AssertionError(

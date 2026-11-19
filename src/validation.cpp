@@ -5269,9 +5269,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     m_chain.SetTip(*pindexDelete->pprev);
     m_chainman.UpdateIBDStatus();
 
-    // A disconnect invalidates the incremental modern-PoS stake registry;
-    // it rebuilds from the (now shorter) active chain on next use.
-    if (m_stake_tracker) m_stake_tracker->MarkDirty();
+    if (m_stake_tracker) m_stake_tracker->BlockDisconnected(*pindexDelete);
     // The binding index reverts the disconnected block exactly (or marks
     // itself for rebuild when not in step).
     if (m_finality_bindings) m_finality_bindings->BlockDisconnected(*pindexDelete);

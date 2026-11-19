@@ -6,10 +6,14 @@
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
+from time import monotonic
 
 from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, FlowMeshReleaseTest
+from test_framework.authproxy import AuthServiceProxy, JSONRPCException
 from test_framework.messages import CTransaction, CTxOut, tx_from_hex
 from test_framework.test_framework import SkipTest
 from test_framework.util import assert_equal, assert_raises_rpc_error, p2p_port, rpc_port
@@ -40,9 +44,28 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
                             help="also qualify native settlement checkpoints")
         parser.add_argument("--withdrawals", action="store_true",
                             help="also qualify payouts through native settlement checkpoints")
+        parser.add_argument("--history-blocks", type=int,
+                            help="add this many native Modern PoS blocks and compare short and long live-seat fork recovery")
+        parser.add_argument("--history-metrics", type=Path,
+                            help="write the short and long fork timings to this JSON path")
+        parser.add_argument("--peer-fork", action="store_true",
+                            help="measure consensus selection of a heavier peer branch with debug-only index checks disabled")
+        parser.add_argument("--require-replay-metrics", action="store_true",
+                            help="require the native replay counters during the peer-fork test")
 
     def skip_test_if_missing_module(self):
         super().skip_test_if_missing_module()
+        if self.options.history_blocks is not None:
+            if self.options.history_blocks <= 0:
+                raise AssertionError("--history-blocks must be positive")
+            self.options.withdrawals = True
+            if self.options.peer_fork:
+                for args in self.extra_args:
+                    args.append("-checkblockindex=0")
+        elif self.options.history_metrics is not None or self.options.peer_fork:
+            raise AssertionError("--history-metrics and --peer-fork require --history-blocks")
+        if self.options.require_replay_metrics and not self.options.peer_fork:
+            raise AssertionError("--require-replay-metrics requires --peer-fork")
         if self.options.withdrawals:
             self.options.settlement = True
         if self.options.settlement and not self.config["components"].getboolean("ENABLE_REGTEST_SETTLEMENT", fallback=False):
@@ -222,6 +245,8 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
                 checkpoints = self.exercise_settlement(n0, deposit_height, account, vault["vault_id"])
             if self.options.withdrawals:
                 withdrawal = self.exercise_withdrawal(n0, account, vault_input, checkpoints[-1])
+            if self.options.history_blocks is not None:
+                withdrawal = self.exercise_history(n0, vault, account, *withdrawal)
             for seat in list(self.seats):
                 assert_equal(self.stop_seat(seat), 0)
         finally:
@@ -281,7 +306,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             pin = scan(vault["base"])["pin"]
             if pin is not None and pin["height"] >= height:
                 break
-            self.mine_pos_blocks(1)
+            self.mine_pos_blocks(1, allow_overshoot=True)
         else:
             raise AssertionError(f"B3 finality did not reach deposit block {height}: {pin}")
         parent = {"height": parent_height, "hash": parent_hash}
@@ -352,7 +377,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         txid = node.sendrawtransaction(signed)
         self.synchronize_mempools()
         start = node.getblockcount() + 1
-        self.mine_pos_blocks(1)
+        self.mine_pos_blocks(1, allow_overshoot=True)
         height = self.transaction_height(node, txid, start)
         checkpoint = node.getfm2regtestcheckpoint()
         assert_equal(checkpoint, {
@@ -397,7 +422,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
 
         txid = self.broadcast_deposit(n0, account, vault_id)
         start = n0.getblockcount() + 1
-        self.mine_pos_blocks(1)
+        self.mine_pos_blocks(1, allow_overshoot=True)
         second_deposit_height = self.transaction_height(n0, txid, start)
         self.advance_finality_through(n0, second_deposit_height)
         assert_equal(n0.getfm2regtestcheckpoint(), first)
@@ -414,7 +439,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             status = node.getfm2regtestchain(0, genesis, NATIVE_DEPTH, 1)
             if status["pin"] and status["pin"]["height"] >= height and status["tip"]["height"] - NATIVE_DEPTH >= height:
                 return
-            self.mine_pos_blocks(1)
+            self.mine_pos_blocks(1, allow_overshoot=True)
         raise AssertionError(f"B3 finality and depth did not cover height {height}: {status}")
 
     @staticmethod
@@ -422,7 +447,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         return next(coin for coin in node.listunspent()
                     if coin["spendable"] and coin["safe"] and coin["amount"] >= Decimal(5))
 
-    def exercise_withdrawal(self, n0, account, vault_input, previous):
+    def exercise_withdrawal(self, n0, account, vault_input, previous, balance=2 * DEPOSIT_ATOMS):
         recipient = self.nodes[1]
         address = recipient.getnewaddress()
         destination = recipient.getaddressinfo(address)["scriptPubKey"]
@@ -443,7 +468,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         assert_equal(n0.getfm2regtestwithdrawal(action_id), None)
         assert_equal(recipient.getreceivedbyaddress(address, 0), Decimal(0))
 
-        remaining = 2 * DEPOSIT_ATOMS - WITHDRAWAL_ATOMS
+        remaining = balance - WITHDRAWAL_ATOMS
         artifact = self.wait_for_checkpoint_proof(1, result["height"], remaining)
         sequence = previous["sequence"] + 1
         proof = self.link_checkpoint(artifact, sequence, previous["id"])
@@ -487,7 +512,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         txid = n0.sendrawtransaction(signed)
         self.synchronize_mempools()
         start = n0.getblockcount() + 1
-        self.mine_pos_blocks(1)
+        self.mine_pos_blocks(1, allow_overshoot=True)
         height = self.transaction_height(n0, txid, start)
         paid = {
             "txid": txid, "vout": payment["n"], "height": height, "blockhash": n0.getblockhash(height),
@@ -525,6 +550,227 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.log.info("All B3 validators confirmed exactly one payout of %d atoms to the requested wallet script", WITHDRAWAL_ATOMS)
         return checkpoint, paid_record
 
+    def measure_tip_replacement(self, n0, label, vault, account, checkpoint, withdrawal):
+        self.mine_pos_blocks(1, allow_overshoot=True)
+        height = n0.getblockcount()
+        old_tip = n0.getbestblockhash()
+        fork_point = n0.getblockhash(height - 1)
+        before = self.heights()
+        replay_before = [self.replay_metrics(node) for node in self.nodes]
+        disconnect_ms = []
+        self.log.info("%s history: replace native B3 tip %d above finality with live FlowMesh seats", label, height)
+        for node in self.nodes:
+            status = node.getfm2regtestchain(0, vault["base"]["hash"], NATIVE_DEPTH, 1)
+            assert_equal(status["tip"], {"height": height, "hash": old_tip})
+            assert status["pin"]["height"] < height, status
+            started = monotonic()
+            node.invalidateblock(old_tip)
+            disconnect_ms.append(round((monotonic() - started) * 1000, 3))
+            assert_equal(node.getbestblockhash(), fork_point)
+        replay_disconnected = [self.replay_metrics(node) for node in self.nodes]
+
+        # Keep FlowMesh active at the common parent while all B3 nodes have
+        # disconnected the old tip. The finalized deposit state is unchanged.
+        started = monotonic()
+        self.wait_for_height(max(before.values()) + 2)
+        seats_progress_ms = round((monotonic() - started) * 1000, 3)
+        self.set_chain_time(self.mock_time + 1)
+        started = monotonic()
+        self.mine_pos_blocks(1, allow_overshoot=True)
+        replacement_ms = round((monotonic() - started) * 1000, 3)
+        replacement = n0.getblockhash(height)
+        replay_replaced = [self.replay_metrics(node) for node in self.nodes]
+        assert replacement != old_tip
+        assert_equal(n0.getblockheader(replacement)["previousblockhash"], fork_point)
+        after = self.check_live_fork_state(account, checkpoint, withdrawal, before)
+        return {
+            "label": label,
+            "method": "invalidateblock_then_stake",
+            "height": height,
+            "modern_pos_blocks": height - CORRIDOR_END,
+            "disconnected_blocks_per_node": 1,
+            "old_tip": old_tip,
+            "replacement_block": replacement,
+            "replacement_tip_height": n0.getblockcount(),
+            "invalidateblock_ms": disconnect_ms,
+            "live_seat_progress_ms": seats_progress_ms,
+            "mine_and_sync_replacement_ms": replacement_ms,
+            "seat_heights_before": before,
+            "seat_heights_after": after,
+            "replay_while_disconnecting": self.replay_delta(replay_before, replay_disconnected),
+            "replay_through_replacement": self.replay_delta(replay_before, replay_replaced),
+        }
+
+    def check_live_fork_state(self, account, checkpoint, withdrawal, before):
+        after = self.heights()
+        for seat in self.seats:
+            assert after[seat] >= before[seat] + 2
+            assert self.check_balance(self.account_state(seat, account), checkpoint["liabilities"])
+            assert_equal(self.nodes[seat].getfm2regtestcheckpoint(), checkpoint)
+            assert_equal(self.nodes[seat].getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
+        return after
+
+    @staticmethod
+    def probe_tip_rpc(node, first_sample, stop):
+        rpc = AuthServiceProxy(node.url, timeout=60)
+        samples = []
+        while not stop.is_set():
+            started = monotonic()
+            rpc.getblockcount()
+            samples.append((started, monotonic()))
+            first_sample.set()
+            stop.wait(0.001)
+        return samples
+
+    def measure_heavier_branch(self, n0, label, vault, account, checkpoint, withdrawal):
+        majority = self.nodes[1:]
+        fork_height = n0.getblockcount()
+        fork_point = n0.getbestblockhash()
+        before = self.heights()
+        self.log.info("%s history: build two native B3 branches from height %d with live seats", label, fork_height)
+        self.disconnect_nodes(1, 0)
+        self.mine_pos_blocks(1, nodes=[n0])
+        old_tip = n0.getbestblockhash()
+        orphan_height = fork_height + 1
+        assert_equal(n0.getblockcount(), orphan_height)
+        status = n0.getfm2regtestchain(0, vault["base"]["hash"], NATIVE_DEPTH, 1)
+        assert status["pin"]["height"] <= fork_height, status
+        assert_equal(majority[0].getbestblockhash(), fork_point)
+
+        # No staking safety rule or PoS validation is changed. The three
+        # peers can build a heavier suffix above the common finality pin.
+        self.mine_pos_blocks(2, allow_overshoot=True, nodes=majority)
+        replacement = majority[0].getblockhash(orphan_height)
+        winning_tip = majority[0].getbestblockhash()
+        winning_height = majority[0].getblockcount()
+        assert replacement != old_tip
+        assert_equal(majority[0].getblockheader(replacement)["previousblockhash"], fork_point)
+        assert int(majority[0].getblockheader(winning_tip)["chainwork"], 16) > int(n0.getblockheader(old_tip)["chainwork"], 16)
+        assert_equal(n0.getbestblockhash(), old_tip)
+        blocks = [majority[0].getblock(majority[0].getblockhash(height), 0)
+                  for height in range(orphan_height, winning_height + 1)]
+        replay_before = [self.replay_metrics(node) for node in self.nodes]
+
+        first_sample, stop = Event(), Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            probe = pool.submit(self.probe_tip_rpc, n0, first_sample, stop)
+            try:
+                assert first_sample.wait(5), "B3 tip RPC probe did not start"
+                started = monotonic()
+                for block in blocks:
+                    result = n0.submitblock(block)
+                    assert result in (None, "inconclusive"), result
+                assert_equal(n0.getbestblockhash(), winning_tip)
+                finished = monotonic()
+            finally:
+                stop.set()
+            rpc_ms = [round((end - begin) * 1000, 3) for begin, end in probe.result()
+                      if begin <= finished and end >= started]
+
+        replacement_ms = round((finished - started) * 1000, 3)
+        replay_replaced = [self.replay_metrics(node) for node in self.nodes]
+        replay = self.replay_delta(replay_before, replay_replaced)
+        if replay is None:
+            assert not self.options.require_replay_metrics, "Native replay metrics RPC is required"
+        else:
+            for index, trackers in enumerate(replay):
+                for name, tracker in trackers.items():
+                    assert tracker["rebuilds"] == 0, f"Node {index} rebuilt {name} state during the peer fork: {tracker}"
+                    assert tracker["blocks_read"] == 0, f"Node {index} reread {name} history during the peer fork: {tracker}"
+                    assert_equal(tracker["undo_disconnects"], int(index == 0))
+        self.connect_nodes(1, 0)
+        self.sync_blocks()
+        started = monotonic()
+        self.wait_for_height(max(before.values()) + 2)
+        seats_progress_ms = round((monotonic() - started) * 1000, 3)
+        after = self.check_live_fork_state(account, checkpoint, withdrawal, before)
+        return {
+            "label": label,
+            "method": "submit_heavier_peer_branch",
+            "height": orphan_height,
+            "modern_pos_blocks": orphan_height - CORRIDOR_END,
+            "disconnected_blocks_on_node0": 1,
+            "old_tip": old_tip,
+            "replacement_block": replacement,
+            "replacement_tip_height": winning_height,
+            "consensus_replacement_ms": replacement_ms,
+            "tip_rpc_ms": rpc_ms,
+            "live_seat_progress_ms": seats_progress_ms,
+            "seat_heights_before": before,
+            "seat_heights_after": after,
+            "replay_through_replacement": replay,
+        }
+
+    @staticmethod
+    def replay_metrics(node):
+        try:
+            return node.getfm2regtestreplaymetrics()
+        except JSONRPCException as error:
+            if error.error["code"] != -32601:  # The predecessor lacks this RPC.
+                raise
+            return None
+
+    @staticmethod
+    def replay_delta(before, after):
+        assert_equal([value is None for value in before], [value is None for value in after])
+        if before[0] is None:
+            assert all(value is None for value in before)
+            return None
+        return [
+            {tracker: {key: end[tracker][key] - value for key, value in start[tracker].items()}
+             for tracker in ("finality", "stake")}
+            for start, end in zip(before, after)
+        ]
+
+    def exercise_history(self, n0, vault, account, checkpoint, withdrawal):
+        measure = self.measure_heavier_branch if self.options.peer_fork else self.measure_tip_replacement
+        short = measure(n0, "short", vault, account, checkpoint, withdrawal)
+        self.log.info("Short-history fork measurements: %s", json.dumps(short, sort_keys=True))
+        count = self.options.history_blocks
+        self.log.info("Advance at least %d signed Modern PoS blocks on all four native B3 nodes", count)
+        growth_start = n0.getblockcount()
+        started = monotonic()
+        while n0.getblockcount() < growth_start + count:
+            remaining = growth_start + count - n0.getblockcount()
+            self.mine_pos_blocks(min(remaining, 64), allow_overshoot=True, continuous=True)
+            self.log.info("Modern PoS history reached B3 height %d", n0.getblockcount())
+        actual_growth = n0.getblockcount() - growth_start
+        growth_ms = round((monotonic() - started) * 1000, 3)
+        long = measure(n0, "long", vault, account, checkpoint, withdrawal)
+        self.log.info("Long-history fork measurements: %s", json.dumps(long, sort_keys=True))
+        assert long["modern_pos_blocks"] - short["modern_pos_blocks"] >= count + 1
+
+        self.log.info("Exercise a new VaultV2 deposit, checkpoint and payout on the replacement branch")
+        txid = self.broadcast_deposit(n0, account, vault["vault_id"])
+        self.mine_pos_blocks(1, allow_overshoot=True)
+        deposit_height = self.transaction_height(n0, txid, long["height"] + 1)
+        assert_equal(n0.getblockhash(long["height"]), long["replacement_block"])
+        self.advance_finality_through(n0, deposit_height)
+        balance = checkpoint["liabilities"] + DEPOSIT_ATOMS
+        artifact = self.wait_for_checkpoint_proof(deposit_height, checkpoint["slot"] + 1, balance)
+        sequence = checkpoint["sequence"] + 1
+        proof = self.link_checkpoint(artifact, sequence, checkpoint["id"])
+        funded = self.publish_checkpoint_v2(n0, proof, artifact, sequence)
+        paid_checkpoint, paid = self.exercise_withdrawal(n0, account, {"txid": txid, "vout": 0}, funded, balance)
+        assert paid["id"] != withdrawal["id"]
+        for node in self.nodes:
+            assert_equal(node.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
+
+        metrics = {
+            "history_blocks_requested": count,
+            "history_blocks_added": actual_growth,
+            "history_growth_ms": growth_ms,
+            "fork_samples": [short, long],
+            "post_fork_deposit_height": deposit_height,
+            "post_fork_checkpoint_height": paid_checkpoint["height"],
+            "post_fork_payout_height": paid["paid"]["height"],
+        }
+        encoded = json.dumps(metrics, sort_keys=True)
+        self.log.info("Native B3 history and shallow fork measurements: %s", encoded)
+        if self.options.history_metrics is not None:
+            self.options.history_metrics.write_text(encoded + "\n")
+        return paid_checkpoint, paid
+
     def check_checkpoint_recovery(self, n0, first, second):
         self.log.info("Disconnect and reconnect B3's above-pin settlement block")
         n0.invalidateblock(second["blockhash"])
@@ -540,10 +786,14 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
 
     def check_withdrawal_recovery(self, n0, checkpoint, withdrawal):
         self.log.info("Restart and reindex a B3 node with the finalized payout")
-        self.restart_node(0, extra_args=self.extra_args[0])
+        args = self.extra_args[0]
+        if self.options.history_blocks is not None:
+            # The validated history may have advanced well beyond wall time.
+            args = [*args, f"-mocktime={self.mock_time}"]
+        self.restart_node(0, extra_args=args)
         assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
         assert_equal(n0.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
-        self.restart_node(0, extra_args=[*self.extra_args[0], "-reindex"])
+        self.restart_node(0, extra_args=[*args, "-reindex"])
         self.wait_until(lambda: n0.getfm2regtestwithdrawal(withdrawal["id"]) == withdrawal, timeout=60)
         assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
 

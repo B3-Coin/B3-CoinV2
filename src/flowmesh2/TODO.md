@@ -275,7 +275,7 @@ for M10. ARCHITECTURE.md §0 and §15 describe each.
 | MB1-ADP-07 | MB1 | todo | NONE | — | Synchronous authority epoch in `ConnectTip`/`DisconnectTip` | b3d | a reorg at or below the anchor bumps the epoch; above it does not | MB1/MB1-ADP-07/ | PLAN-11, CONS-10, OWNER-GATED |
 | MB1-REG-08 | MB1 | todo | NONE | — | Append-only MPA/wire registry | new | duplicate-number lint | MB1/MB1-REG-08/ | C-20, D14 |
 | MB1-TST-09 | MB1 | todo | NONE | — | CONS-13 functional tests; fuzz ≥ 24 CPU-h | new | reports | MB1/MB1-TST-09/ | CONS-13 |
-| B0-B3D-01 | B0 | todo | NONE | — | Bounded per-block undo of derived state, equal to full replay | b3d | undo equals replay; the 97 s replay is gone | B0/B0-B3D-01/ | CONS-3, OWNER-GATED |
+| B0-B3D-01 | B0 | todo | NONE | — | Bounded per-block undo of derived state, equal to full replay. Stage 3 step 6 adds retained warm stake and finality undo with a native long-history VaultV2 reorg exercise. | b3d | undo equals replay; the 97 s replay is gone | B0/B0-B3D-01/ | CONS-3, OWNER-GATED |
 
 ## M4 — [CC] C4 agreement and storage
 

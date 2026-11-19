@@ -332,3 +332,29 @@ Add `--withdrawals` to the native functional command to test the signed
 debit, checkpoint finality, wallet payout, one-time receipt, branch change,
 restart, and reindex. The same opt-in B3 build and test authority are used
 throughout.
+
+### Long-history B3 reorg exercise
+
+Run the full flow with `--history-blocks 4096 --peer-fork
+--require-replay-metrics --history-metrics /tmp/fm2-reorg.json`.
+The fixture measures a shallow fork before and after adding signed B3 PoS
+blocks with all four FlowMesh seats live. It checks the old payout against
+the replacement chain and makes another B3 deposit, checkpoint, and wallet
+payout on the new branch. The JSON records B3 height, fork timings,
+continued seat progress and the stake and finality work on each node.
+Peer-fork mode submits the heavier branch for normal chain selection
+and requires zero tracker rebuilds and block rereads during the switch.
+
+In the matched 4,096-block run, the old daemon took 601.652 ms
+to switch branches at B3 height 4,284. The rebuilt daemon took 2.792 ms.
+On the reorging node, finality and stake each recorded one undo and zero
+historical reads or rebuilds. A fresh deposit, checkpoint and payout
+succeeded after the switch, and the payout record survived restart and
+reindex. The run and machine timings are archived under
+`B0/B0-B3D-01/20261120-native-peer-fork-4096/` in the evidence folder.
+
+The warm stake and finality trackers retain per-block undo through the
+configured reorg horizon. The fixture reads their diagnostic counters
+over `getfm2regtestreplaymetrics`. This RPC observes running state without
+synchronizing either tracker. Cold startup, reindex, and rollback past the
+retained undo can still rebuild from block files.

@@ -10,16 +10,21 @@
 #include <modern/stake.h>
 #include <node/blockstorage.h>
 
+#include <algorithm>
 #include <string>
 
 namespace node {
 
-void StakeTracker::ApplyBlock(const CBlock& block, const int height)
+void StakeTracker::ApplyBlock(const CBlock& block, const CBlockIndex& index, const Consensus::Params& params)
 {
+    Undo undo{index.GetBlockHash(), {}};
     for (const CTransactionRef& tx : block.vtx) {
         if (!tx->IsCoinBase()) {
             for (const CTxIn& in : tx->vin) {
-                m_stakes.erase(in.prevout);
+                const auto spent{m_stakes.find(in.prevout)};
+                if (spent == m_stakes.end()) continue;
+                undo.changes.emplace_back(spent->first, spent->second);
+                m_stakes.erase(spent);
             }
         }
         for (uint32_t i{0}; i < tx->vout.size(); ++i) {
@@ -30,10 +35,15 @@ void StakeTracker::ApplyBlock(const CBlock& block, const int height)
             // A connected modern block cannot contain an invalid claiming
             // output (ContextualCheckBlock enforces it); stay total anyway.
             if (!view) continue;
-            m_stakes.emplace(COutPoint{tx->GetHash(), i},
-                             Entry{view->amount, view->validator_key, height});
+            const auto [added, inserted]{m_stakes.emplace(COutPoint{tx->GetHash(), i},
+                             Entry{view->amount, view->validator_key, index.nHeight})};
+            if (inserted) undo.changes.emplace_back(added->first, std::nullopt);
         }
     }
+    constexpr int DEFAULT_RETENTION{1'440};
+    const int horizon{params.modern_pos ? params.modern_pos->reorg_horizon.value_or(DEFAULT_RETENTION) : DEFAULT_RETENTION};
+    m_undo.push_back(std::move(undo));
+    while (m_undo.size() > static_cast<size_t>(std::max(1, horizon))) m_undo.pop_front();
 }
 
 bool StakeTracker::Sync(const CChain& chain, const BlockManager& blockman, const Consensus::Params& params,
@@ -53,7 +63,9 @@ bool StakeTracker::Sync(const CChain& chain, const BlockManager& blockman, const
         chain[m_synced_height]->GetBlockHash() == m_synced_tip) {
         start = m_synced_height + 1;
     } else {
+        ++m_rebuilds;
         m_stakes.clear();
+        m_undo.clear();
         m_dirty = true;
     }
 
@@ -63,10 +75,12 @@ bool StakeTracker::Sync(const CChain& chain, const BlockManager& blockman, const
         if (pindex == nullptr || !blockman.ReadBlock(block, *pindex)) {
             LogWarning("StakeTracker: cannot read modern block at height %d; registry unavailable", height);
             m_stakes.clear();
+            m_undo.clear();
             m_dirty = true;
             return false;
         }
-        ApplyBlock(block, height);
+        ++m_blocks_read;
+        ApplyBlock(block, *pindex, params);
     }
     m_synced_tip = target.GetBlockHash();
     m_synced_height = target.nHeight;
@@ -83,9 +97,29 @@ void StakeTracker::BlockConnected(const CBlock& block, const CBlockIndex& index,
         m_dirty = true;
         return;
     }
-    ApplyBlock(block, index.nHeight);
+    ApplyBlock(block, index, params);
     m_synced_tip = index.GetBlockHash();
     m_synced_height = index.nHeight;
+}
+
+void StakeTracker::BlockDisconnected(const CBlockIndex& index)
+{
+    if (index.pprev == nullptr || !Synced(index.GetBlockHash()) || m_undo.empty() || m_undo.back().hash != m_synced_tip) {
+        MarkDirty();
+        return;
+    }
+    const auto& changes{m_undo.back().changes};
+    for (auto it{changes.rbegin()}; it != changes.rend(); ++it) {
+        if (it->second) {
+            m_stakes.insert_or_assign(it->first, *it->second);
+        } else {
+            m_stakes.erase(it->first);
+        }
+    }
+    m_undo.pop_back();
+    m_synced_tip = index.pprev->GetBlockHash();
+    m_synced_height = index.pprev->nHeight;
+    ++m_undo_disconnects;
 }
 
 std::map<ValidatorKey, CAmount> StakeTracker::ActiveWeights(const int eval_height, CAmount& total) const

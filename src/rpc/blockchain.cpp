@@ -7808,6 +7808,46 @@ static void RequireFm2RegtestCheckpoint(const ChainstateManager& chainman)
     }
 }
 
+static RPCHelpMan getfm2regtestreplaymetrics()
+{
+    const std::vector<RPCResult> counters{
+        {RPCResult::Type::NUM, "rebuilds", "Historical index rebuilds in this process"},
+        {RPCResult::Type::NUM, "blocks_read", "Blocks read by tracker synchronization"},
+        {RPCResult::Type::NUM, "undo_disconnects", "Tips disconnected using in-memory undo"},
+    };
+    return RPCHelpMan{
+        "getfm2regtestreplaymetrics",
+        "Read diagnostic counters for warm finality and stake rollback on the configured FlowMesh regtest chain.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+                  {
+                      {RPCResult::Type::NUM, "height", "Active B3 tip height"},
+                      {RPCResult::Type::OBJ, "finality", "Finality tracker counters", counters},
+                      {RPCResult::Type::OBJ, "stake", "Stake tracker counters used by modern finality", counters},
+                  }},
+        RPCExamples{HelpExampleCli("getfm2regtestreplaymetrics", "")},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
+            RequireFm2RegtestCheckpoint(chainman);
+            LOCK(cs_main);
+            auto& chainstate{chainman.ActiveChainstate()};
+            const auto& finality{chainstate.ModernFinality()};
+            const auto counters_json{[](const auto& tracker) {
+                UniValue out{UniValue::VOBJ};
+                out.pushKV("rebuilds", tracker.Rebuilds());
+                out.pushKV("blocks_read", tracker.BlocksRead());
+                out.pushKV("undo_disconnects", tracker.UndoDisconnects());
+                return out;
+            }};
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("height", chainstate.m_chain.Height());
+            result.pushKV("finality", counters_json(finality));
+            result.pushKV("stake", counters_json(finality.Stakes()));
+            return result;
+        },
+    };
+}
+
 static RPCHelpMan createfm2regtestcheckpoint()
 {
     return RPCHelpMan{
@@ -8059,6 +8099,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
 #ifdef B3_REGTEST_SETTLEMENT
         {"blockchain", &createfm2regtestcheckpoint},
         {"blockchain", &getfm2regtestcheckpoint},
+        {"blockchain", &getfm2regtestreplaymetrics},
         {"blockchain", &createfm2regtestwithdrawal},
         {"blockchain", &getfm2regtestwithdrawal},
 #endif

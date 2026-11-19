@@ -135,6 +135,7 @@ void FinalityTracker::Reset()
     m_stakes.MarkDirty();
     m_bindings.MarkDirty();
     m_fresh_keys.MarkDirty();
+    m_undo.clear();
     m_synced_tip.SetNull();
     m_synced_height = -1;
     m_dirty = true;
@@ -449,9 +450,9 @@ bool FinalityTracker::JudgeCandidateCertificateV2(const modern::FinalizedBlockV2
                                  error);
 }
 
-bool FinalityTracker::ApplyModern(const CBlock& block, const CBlockIndex& index,
-                                  const Consensus::Params& params,
-                                  const BridgeStateIndex* bridge_index)
+std::optional<FinalityTracker::State> FinalityTracker::ConnectedModernState(
+    const CBlock& block, const CBlockIndex& index, const Consensus::Params& params,
+    const BridgeStateIndex* bridge_index) const
 {
     // H1: the block's own consensus-checked round decides whether it is an
     // escape block (block data only: the exact timestamps of the block and
@@ -466,7 +467,7 @@ bool FinalityTracker::ApplyModern(const CBlock& block, const CBlockIndex& index,
         if (!round) {
             LogWarning("FinalityTracker: connected block %s (height %d) has no exact modern-PoS round",
                        index.GetBlockHash().ToString(), index.nHeight);
-            return false;
+            return std::nullopt;
         }
     }
     State s{Projected(index.nHeight, params, round)};
@@ -474,14 +475,14 @@ bool FinalityTracker::ApplyModern(const CBlock& block, const CBlockIndex& index,
         // Never store a guessed producer schedule: rebuild through Sync().
         LogWarning("FinalityTracker: connected block %s (height %d): H1 producer schedule unavailable",
                    index.GetBlockHash().ToString(), index.nHeight);
-        return false;
+        return std::nullopt;
     }
     if (s.fresh_unavailable) {
         // Never store a guessed fresh state: the caller marks the tracker
         // dirty and the next Sync() rebuilds it.
         LogWarning("FinalityTracker: connected block %s (height %d): fresh-lineage committee unavailable",
                    index.GetBlockHash().ToString(), index.nHeight);
-        return false;
+        return std::nullopt;
     }
     std::optional<modern::FinalityCertificatePair> pair;
     std::optional<modern::FinalityCertificateV2Record> fresh_record;
@@ -490,7 +491,7 @@ bool FinalityTracker::ApplyModern(const CBlock& block, const CBlockIndex& index,
                                   bridge_index)) {
         LogWarning("FinalityTracker: connected block %s (height %d) carries an invalid certificate (%s)",
                    index.GetBlockHash().ToString(), index.nHeight, error);
-        return false;
+        return std::nullopt;
     }
     if (pair) {
         const auto& fb{pair->finalized_block};
@@ -508,11 +509,10 @@ bool FinalityTracker::ApplyModern(const CBlock& block, const CBlockIndex& index,
                                    params.modern_pos->checkpoint_interval)) {
             LogWarning("FinalityTracker: connected block %s (height %d): fresh-lineage history unavailable",
                        index.GetBlockHash().ToString(), index.nHeight);
-            return false;
+            return std::nullopt;
         }
     }
-    m_state = std::move(s);
-    return true;
+    return s;
 }
 
 // ---------------------------------------------------------------- sync
@@ -543,6 +543,46 @@ bool FinalityTracker::StepTrackers(const CBlock& block, const CBlockIndex& index
     return m_stakes.Synced(index.GetBlockHash()) && m_bindings.Synced(index.GetBlockHash());
 }
 
+bool FinalityTracker::AdvanceBlock(
+    const CBlock& block, const CBlockIndex& index, const CChain* chain,
+    const BlockManager* blockman, const Consensus::Params& params, const BridgeStateIndex* bridge_index)
+{
+    std::optional<State> next;
+    const auto modern_start{Consensus::ModernPosStartHeight(params)};
+    if (modern_start && index.nHeight >= *modern_start) {
+        next = ConnectedModernState(block, index, params, bridge_index);
+        if (!next) return false;
+    }
+    if (!StepTrackers(block, index, chain, blockman, params)) {
+        LogWarning("FinalityTracker: stake/binding state unavailable at height %d", index.nHeight);
+        return false;
+    }
+
+    if (FreshKeyModeConfigured(params)) {
+        // The experimental fresh-key index still replays after a disconnect.
+        m_undo.clear();
+    } else {
+        constexpr int DEFAULT_UNDO_DEPTH{1'440};
+        const int horizon{params.modern_pos ? params.modern_pos->reorg_horizon.value_or(DEFAULT_UNDO_DEPTH) : DEFAULT_UNDO_DEPTH};
+        Undo& undo{m_undo.emplace_back()};
+        undo.block_hash = index.GetBlockHash();
+        if (next) {
+            undo.epoch_count = m_state.epoch_starts.size();
+            if (m_state.fresh) {
+                undo.fresh_epoch_count = m_state.fresh->epoch_starts.size();
+                std::vector<int>{}.swap(m_state.fresh->epoch_starts);
+            }
+            std::vector<int>{}.swap(m_state.epoch_starts);
+            undo.previous.emplace(std::move(m_state));
+        }
+        while (m_undo.size() > static_cast<size_t>(std::max(1, horizon))) m_undo.pop_front();
+    }
+    if (next) m_state = std::move(*next);
+    m_synced_tip = index.GetBlockHash();
+    m_synced_height = index.nHeight;
+    return true;
+}
+
 const FreshKeyBindingIndex* FinalityTracker::FreshKeys(const Consensus::Params& params) const
 {
     if (!FreshKeyModeConfigured(params) || m_dirty || !m_fresh_keys.Synced(m_synced_tip)) return nullptr;
@@ -559,7 +599,6 @@ bool FinalityTracker::Sync(const CChain& chain, const BlockManager& blockman, co
 
     const std::optional<int> final_height{Consensus::LegacyFinalHeight(params)};
     if (!final_height) return false; // No modern era configured: nothing to track.
-    const std::optional<int> modern_start{Consensus::ModernPosStartHeight(params)};
 
     int start{*final_height + 1};
     if (!m_dirty && m_synced_height >= *final_height && m_synced_height <= target.nHeight &&
@@ -576,6 +615,7 @@ bool FinalityTracker::Sync(const CChain& chain, const BlockManager& blockman, co
         }
     } else {
         Reset();
+        ++m_rebuilds;
         // Empty state "as of H": the first modern-era block extends it.
         m_synced_height = *final_height;
         if (const CBlockIndex* h{chain[*final_height]}) m_synced_tip = h->GetBlockHash();
@@ -589,18 +629,11 @@ bool FinalityTracker::Sync(const CChain& chain, const BlockManager& blockman, co
             Reset();
             return false;
         }
-        if (modern_start && height >= *modern_start &&
-            !ApplyModern(block, *pindex, params, bridge_index)) {
+        ++m_blocks_read;
+        if (!AdvanceBlock(block, *pindex, &chain, &blockman, params, bridge_index)) {
             Reset();
             return false;
         }
-        if (!StepTrackers(block, *pindex, &chain, &blockman, params)) {
-            LogWarning("FinalityTracker: stake/binding state unavailable at height %d", height);
-            Reset();
-            return false;
-        }
-        m_synced_tip = pindex->GetBlockHash();
-        m_synced_height = height;
     }
     // Fresh-key mode: an empty span (target == H) steps nothing, and a knob
     // configured after the last walk leaves the fresh key index behind the
@@ -633,18 +666,44 @@ void FinalityTracker::BlockConnected(const CBlock& block,
         m_dirty = true;
         return;
     }
-    const std::optional<int> modern_start{Consensus::ModernPosStartHeight(params)};
-    if (modern_start && index.nHeight >= *modern_start &&
-        !ApplyModern(block, index, params, bridge_index)) {
-        m_dirty = true;
+    if (!AdvanceBlock(block, index, nullptr, nullptr, params, bridge_index)) MarkDirty();
+}
+
+void FinalityTracker::BlockDisconnected(const CBlockIndex& index)
+{
+    if (!Synced(index.GetBlockHash()) || !index.pprev ||
+        m_undo.empty() || m_undo.back().block_hash != index.GetBlockHash()) {
+        MarkDirty();
         return;
     }
-    if (!StepTrackers(block, index, nullptr, nullptr, params)) {
-        m_dirty = true;
+    auto& undo{m_undo.back()};
+    if (undo.previous && (undo.epoch_count > m_state.epoch_starts.size() ||
+                          (undo.previous->fresh &&
+                           (!m_state.fresh || undo.fresh_epoch_count > m_state.fresh->epoch_starts.size())))) {
+        MarkDirty();
         return;
     }
-    m_synced_tip = index.GetBlockHash();
-    m_synced_height = index.nHeight;
+    m_stakes.BlockDisconnected(index);
+    m_bindings.BlockDisconnected(index);
+    const CBlockIndex& parent{*index.pprev};
+    if (!m_stakes.Synced(parent.GetBlockHash()) || !m_bindings.Synced(parent.GetBlockHash())) {
+        MarkDirty();
+        return;
+    }
+    if (undo.previous) {
+        m_state.epoch_starts.resize(undo.epoch_count);
+        undo.previous->epoch_starts = std::move(m_state.epoch_starts);
+        if (undo.previous->fresh) {
+            m_state.fresh->epoch_starts.resize(undo.fresh_epoch_count);
+            undo.previous->fresh->epoch_starts = std::move(m_state.fresh->epoch_starts);
+        }
+        m_state = std::move(*undo.previous);
+    }
+    m_undo.pop_back();
+    ++m_undo_disconnects;
+    m_synced_tip = parent.GetBlockHash();
+    m_synced_height = parent.nHeight;
+    m_tip_snapshot = TipSnapshotMemo{};
 }
 
 } // namespace node

@@ -21,6 +21,28 @@
 #include <utility>
 
 namespace node {
+namespace {
+
+// The index retains a delta for each contiguous height. Check the height
+// before returning its record; callers still check the exact block hash.
+const FlowMeshVaultBlockDelta* VaultDeltaAt(const std::deque<FlowMeshVaultBlockDelta>& history, int height)
+{
+    if (history.empty() || height < history.front().height) return nullptr;
+    const auto offset{static_cast<uint64_t>(static_cast<int64_t>(height) - history.front().height)};
+    if (offset >= history.size()) return nullptr;
+    const auto& delta{history[static_cast<size_t>(offset)]};
+    return delta.height == height ? &delta : nullptr;
+}
+
+bool MarketEstablishedAt(const std::deque<FlowMeshVaultBlockDelta>& history, const FlowMeshMarketRecord& market, int height)
+{
+    if (market.created_height > height) return false;
+    const auto* creation{VaultDeltaAt(history, market.created_height)};
+    return creation && creation->block_hash == market.created_block &&
+           std::find(creation->markets_added.begin(), creation->markets_added.end(), market) != creation->markets_added.end();
+}
+
+} // namespace
 
 std::optional<FlowMeshVaultRecord> FlowMeshVaultIndex::Get(
     const COutPoint& outpoint) const
@@ -45,32 +67,10 @@ std::optional<FlowMeshMarketRecord> FlowMeshVaultIndex::Market(
 std::optional<FlowMeshMarketRecord> FlowMeshVaultIndex::MarketAt(
     const flowmesh::MarketId& market_id, const CBlockIndex& anchor) const
 {
+    const auto* anchor_delta{VaultDeltaAt(m_history, anchor.nHeight)};
+    if (!anchor_delta || anchor_delta->block_hash != anchor.GetBlockHash()) return std::nullopt;
     const auto market{Market(market_id)};
-    if (!market || market->created_height > anchor.nHeight) {
-        return std::nullopt;
-    }
-
-    const auto anchor_delta{std::find_if(
-        m_history.begin(), m_history.end(), [&](const auto& delta) {
-            return delta.height == anchor.nHeight;
-        })};
-    if (anchor_delta == m_history.end() ||
-        anchor_delta->block_hash != anchor.GetBlockHash()) {
-        return std::nullopt;
-    }
-
-    const auto creation{std::find_if(
-        m_history.begin(), m_history.end(), [&](const auto& delta) {
-            return delta.height == market->created_height &&
-                   delta.block_hash == market->created_block;
-        })};
-    if (creation == m_history.end() ||
-        std::find(creation->markets_added.begin(),
-                  creation->markets_added.end(), *market) ==
-            creation->markets_added.end()) {
-        return std::nullopt;
-    }
-    return market;
+    return market && MarketEstablishedAt(m_history, *market, anchor.nHeight) ? market : std::nullopt;
 }
 
 bool FlowMeshVaultIndex::VerifyBlock(
@@ -99,8 +99,17 @@ bool FlowMeshVaultIndex::VerifyBlock(
         return false;
     }
 
-    auto scratch{m_live};
-    auto market_scratch{m_markets};
+    // Parse every claimed carrier, but copy live state only for a V1 vault
+    // creation or spend. Native transfers and V2 deposits do not change it.
+    decltype(m_live) scratch;
+    decltype(m_markets) market_scratch;
+    bool have_scratch{false};
+    const auto prepare_scratch = [&] {
+        if (have_scratch) return;
+        scratch = m_live;
+        market_scratch = m_markets;
+        have_scratch = true;
+    };
     std::map<flowmesh::VaultId, FlowMeshMarketRecord> introduced;
     std::vector<FlowMeshVaultRecord> removed_from_parent;
     std::vector<FlowMeshVaultRecord> created_in_order;
@@ -108,10 +117,12 @@ bool FlowMeshVaultIndex::VerifyBlock(
         // A same-transaction/same-block child sees input removals before new
         // outputs, exactly like the UTXO transition it shadows.
         for (const CTxIn& input : tx->vin) {
-            const auto existing{scratch.find(input.prevout)};
-            if (existing == scratch.end()) continue;
+            const auto& live{have_scratch ? scratch : m_live};
+            const auto existing{live.find(input.prevout)};
+            if (existing == live.end()) continue;
             const FlowMeshVaultRecord removed{existing->second};
-            scratch.erase(existing);
+            prepare_scratch();
+            scratch.erase(removed.outpoint);
             if (m_live.contains(removed.outpoint)) {
                 removed_from_parent.push_back(removed);
             }
@@ -150,6 +161,7 @@ bool FlowMeshVaultIndex::VerifyBlock(
             }
             const COutPoint outpoint{
                 tx->GetHash(), static_cast<uint32_t>(output_index)};
+            prepare_scratch();
             if (scratch.contains(outpoint)) {
                 error = "duplicate FlowMesh vault outpoint";
                 return false;
@@ -254,6 +266,10 @@ bool FlowMeshVaultIndex::ConnectBlock(const FlowMeshVaultBlockDelta& delta,
         error = "non-contiguous FlowMesh vault block delta";
         return false;
     }
+    if (delta.removed.empty() && delta.added.empty() && delta.markets_added.empty()) {
+        m_history.push_back(delta); // Empty blocks are still exact lookup anchors.
+        return true;
+    }
     auto next{m_live};
     auto next_markets{m_markets};
     for (const FlowMeshVaultRecord& removed : delta.removed) {
@@ -316,6 +332,10 @@ bool FlowMeshVaultIndex::DisconnectBlock(const int height,
         return false;
     }
     const FlowMeshVaultBlockDelta& delta{m_history.back()};
+    if (delta.removed.empty() && delta.added.empty() && delta.markets_added.empty()) {
+        m_history.pop_back();
+        return true;
+    }
     auto previous{m_live};
     auto previous_markets{m_markets};
     for (auto it{delta.added.rbegin()}; it != delta.added.rend(); ++it) {
@@ -351,15 +371,10 @@ bool FlowMeshVaultIndex::DisconnectBlock(const int height,
 std::optional<FlowMeshVaultRecord> FlowMeshVaultIndex::LookupAt(
     const COutPoint& outpoint, const CBlockIndex& anchor) const
 {
+    const auto* anchor_delta{VaultDeltaAt(m_history, anchor.nHeight)};
+    if (!anchor_delta || anchor_delta->block_hash != anchor.GetBlockHash()) return std::nullopt;
     std::optional<FlowMeshVaultRecord> state{Get(outpoint)};
-    bool found_anchor{false};
-    for (auto delta{m_history.rbegin()}; delta != m_history.rend(); ++delta) {
-        if (delta->height == anchor.nHeight) {
-            if (delta->block_hash != anchor.GetBlockHash()) return std::nullopt;
-            found_anchor = true;
-            break;
-        }
-        if (delta->height < anchor.nHeight) return std::nullopt;
+    for (auto delta{m_history.rbegin()}; delta != m_history.rend() && delta->height > anchor.nHeight; ++delta) {
         for (auto added{delta->added.rbegin()}; added != delta->added.rend();
              ++added) {
             if (added->outpoint != outpoint) continue;
@@ -373,7 +388,6 @@ std::optional<FlowMeshVaultRecord> FlowMeshVaultIndex::LookupAt(
             state = *removed;
         }
     }
-    if (!found_anchor) return std::nullopt;
     return state;
 }
 
@@ -381,18 +395,11 @@ std::vector<FlowMeshMarketRecord> FlowMeshVaultIndex::MarketsAt(
     const CBlockIndex& anchor) const
 {
     std::vector<FlowMeshMarketRecord> out;
-    const auto anchor_delta{std::find_if(
-        m_history.begin(), m_history.end(), [&](const auto& delta) {
-            return delta.height == anchor.nHeight;
-        })};
-    if (anchor_delta == m_history.end() ||
-        anchor_delta->block_hash != anchor.GetBlockHash()) {
-        return out;
-    }
+    const auto* anchor_delta{VaultDeltaAt(m_history, anchor.nHeight)};
+    if (!anchor_delta || anchor_delta->block_hash != anchor.GetBlockHash()) return out;
     for (const auto& [vault_id, market] : m_markets) {
         (void)vault_id;
-        if (market.created_height <= anchor.nHeight &&
-            MarketAt(market.market_id, anchor)) {
+        if (MarketEstablishedAt(m_history, market, anchor.nHeight)) {
             out.push_back(market);
         }
     }
@@ -410,14 +417,8 @@ FlowMeshVaultIndex::LargestWithdrawalInputsAt(
     if (vault_id.IsNull() || anchor.nHeight < 0) {
         return std::nullopt;
     }
-    const auto anchor_delta{std::find_if(
-        m_history.begin(), m_history.end(), [&](const auto& delta) {
-            return delta.height == anchor.nHeight;
-        })};
-    if (anchor_delta == m_history.end() ||
-        anchor_delta->block_hash != anchor.GetBlockHash()) {
-        return std::nullopt;
-    }
+    const auto* anchor_delta{VaultDeltaAt(m_history, anchor.nHeight)};
+    if (!anchor_delta || anchor_delta->block_hash != anchor.GetBlockHash()) return std::nullopt;
 
     const auto better = [](const FlowMeshVaultRecord& a,
                            const FlowMeshVaultRecord& b) {
@@ -531,11 +532,8 @@ std::optional<flowmesh::DepositInfo> FlowMeshVaultIndex::ResolveDepositAt(
     // Do not trust a detached record even if an in-memory caller somehow
     // supplied one: its immutable creation fact must be present in the exact
     // retained active-chain block delta that introduced it.
-    const auto creation{std::find_if(
-        m_history.begin(), m_history.end(), [&](const auto& delta) {
-            return delta.height == record->created_height;
-        })};
-    if (creation == m_history.end() ||
+    const auto* creation{VaultDeltaAt(m_history, record->created_height)};
+    if (!creation ||
         creation->block_hash != record->created_block ||
         std::find(creation->added.begin(), creation->added.end(), *record) ==
             creation->added.end()) {

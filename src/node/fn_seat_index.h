@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -133,12 +134,12 @@ public:
     }
     size_t Size() const { return m_by_outpoint.size(); }
     const std::map<COutPoint, FnSeatRecord>& All() const { return m_by_outpoint; }
-    const std::vector<FnSeatBlockDelta>& History() const { return m_history; }
+    const std::deque<FnSeatBlockDelta>& History() const { return m_history; }
 
 private:
     std::map<COutPoint, FnSeatRecord> m_by_outpoint;
     std::map<FnSeatBlsKey, COutPoint> m_owner_of_key;
-    std::vector<FnSeatBlockDelta> m_history;
+    std::deque<FnSeatBlockDelta> m_history;
     //! Heights where post-block membership crosses the four-seat boundary.
     std::vector<std::pair<int, bool>> m_readiness_transitions;
     mutable std::map<uint256, FnSeatSnapshot> m_snapshots;

@@ -421,10 +421,15 @@ BOOST_AUTO_TEST_CASE(as_of_anchor_tracks_spends_empty_blocks_and_forks)
                          20)};
     const COutPoint deposit{create->GetHash(), 0};
     const auto spend{Tx({CTxOut{0, CScript() << OP_TRUE}}, {deposit}, 21)};
+    const CBlock ordinary{Block({Tx({CTxOut{1, CScript() << OP_TRUE}}, {}, 22)})};
     Connect(index, Verify(index, Block({create}), A3, chain.hashes[A3],
                           params));
-    Connect(index, Verify(index, CBlock{}, A3 + 1, chain.hashes[A3 + 1],
+    const auto deposit_address{reinterpret_cast<std::uintptr_t>(&index.All().begin()->second)};
+    const auto first_delta_address{reinterpret_cast<std::uintptr_t>(&index.History().front())};
+    Connect(index, Verify(index, ordinary, A3 + 1, chain.hashes[A3 + 1],
                           params));
+    BOOST_CHECK_EQUAL(reinterpret_cast<std::uintptr_t>(&index.All().begin()->second), deposit_address);
+    BOOST_CHECK_EQUAL(reinterpret_cast<std::uintptr_t>(&index.History().front()), first_delta_address);
     Connect(index, Verify(index, Block({spend}), A3 + 2,
                           chain.hashes[A3 + 2], params));
 
@@ -446,7 +451,7 @@ BOOST_AUTO_TEST_CASE(as_of_anchor_tracks_spends_empty_blocks_and_forks)
     node::FlowMeshVaultIndex replay;
     Connect(replay, Verify(replay, Block({create}), A3, chain.hashes[A3],
                            params));
-    Connect(replay, Verify(replay, CBlock{}, A3 + 1,
+    Connect(replay, Verify(replay, ordinary, A3 + 1,
                            chain.hashes[A3 + 1], params));
     Connect(replay, Verify(replay, Block({spend}), A3 + 2,
                            chain.hashes[A3 + 2], params));
@@ -458,9 +463,11 @@ BOOST_AUTO_TEST_CASE(as_of_anchor_tracks_spends_empty_blocks_and_forks)
                                         error));
     BOOST_CHECK(index.Get(deposit).has_value());
     const auto before_empty{index.All()};
+    const auto before_undo_address{reinterpret_cast<std::uintptr_t>(&index.All().begin()->second)};
     BOOST_REQUIRE(index.DisconnectBlock(A3 + 1, chain.hashes[A3 + 1],
                                         error));
     BOOST_CHECK(index.All() == before_empty);
+    BOOST_CHECK_EQUAL(reinterpret_cast<std::uintptr_t>(&index.All().begin()->second), before_undo_address);
     BOOST_REQUIRE(index.DisconnectBlock(A3, chain.hashes[A3], error));
     BOOST_CHECK(index.All().empty());
     BOOST_CHECK(index.History().empty());

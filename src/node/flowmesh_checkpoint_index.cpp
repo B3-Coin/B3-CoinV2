@@ -29,6 +29,24 @@
 namespace node {
 namespace {
 
+bool HasFlowMeshV1Records(const CTransaction& tx)
+{
+    return std::any_of(tx.mpa.begin(), tx.mpa.end(), [](const CMpaRecord& record) {
+        return record.payload_version == modern::MPA_VERSION_V1 &&
+               (record.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT ||
+                record.payload_type == modern::MPA_TYPE_FLOWMESH_VAULT_PROOF);
+    });
+}
+
+std::optional<uint256> FlowMeshChainDomain(const Consensus::Params& params, std::string& error)
+{
+    const auto domain{params.legacy_final_hash
+                          ? modern::ModernChainDomain(params.hashGenesisBlock, *params.legacy_final_hash)
+                          : std::nullopt};
+    if (!domain) error = "FlowMesh checkpoint chain domain is unavailable";
+    return domain;
+}
+
 const CBlockIndex* CanonicalDeepAnchor(
     const modern::FlowMeshCheckpointAnchorV1& anchor,
     const int candidate_height, const CChain& chain, const char* name,
@@ -883,7 +901,7 @@ bool CheckFlowMeshVaultTransaction(
 bool FlowMeshCheckpointIndex::VerifyRecords(
     const CTransaction& tx, const int candidate_height,
     const uint256& candidate_block, const CChain& chain,
-    const Consensus::Params& params, const FnSeatIndex& seats,
+    const Consensus::Params& params, const uint256& domain, const FnSeatIndex& seats,
     const FlowMeshVaultIndex& vaults,
     std::map<modern::FlowMeshCheckpointId, FlowMeshConnectedCheckpoint>&
         checkpoints,
@@ -891,15 +909,6 @@ bool FlowMeshCheckpointIndex::VerifyRecords(
     std::set<FlowMeshEffectNullifier>& nullifiers,
     FlowMeshCheckpointBlockDelta& delta, std::string& error) const
 {
-    const auto domain{params.legacy_final_hash
-                          ? modern::ModernChainDomain(params.hashGenesisBlock,
-                                                      *params.legacy_final_hash)
-                          : std::nullopt};
-    if (!domain) {
-        error = "FlowMesh checkpoint chain domain is unavailable";
-        return false;
-    }
-
     for (const CMpaRecord& mpa : tx.mpa) {
         if (mpa.payload_type == modern::MPA_TYPE_FLOWMESH_CHECKPOINT &&
             mpa.payload_version == modern::MPA_VERSION_V1) {
@@ -910,7 +919,7 @@ bool FlowMeshCheckpointIndex::VerifyRecords(
                 return false;
             }
             const auto& core{envelope->core};
-            if (core.domain != *domain) {
+            if (core.domain != domain) {
                 error = "FlowMesh checkpoint names the wrong chain domain";
                 return false;
             }
@@ -927,10 +936,10 @@ bool FlowMeshCheckpointIndex::VerifyRecords(
                 return false;
             }
             const auto expected_market{flowmesh::ComputeFlowMeshMarketId(
-                *domain, market->base_asset)};
+                domain, market->base_asset)};
             const auto expected_vault{
                 expected_market
-                    ? flowmesh::ComputeFlowMeshVaultId(*domain,
+                    ? flowmesh::ComputeFlowMeshVaultId(domain,
                                                        *expected_market)
                     : std::nullopt};
             if (!expected_market || !expected_vault ||
@@ -1116,11 +1125,17 @@ bool FlowMeshCheckpointIndex::VerifyBlock(
     }
     out.height = height;
     out.block_hash = block_hash;
+    if (block.vtx.empty()) return true;
+    const auto domain{FlowMeshChainDomain(params, error)};
+    if (!domain) return false;
+    if (std::none_of(block.vtx.begin(), block.vtx.end(), [](const auto& tx) { return HasFlowMeshV1Records(*tx); })) {
+        return true;
+    }
     auto checkpoints{m_checkpoints};
     auto heads{m_heads};
     auto nullifiers{m_nullifiers};
     for (const CTransactionRef& tx : block.vtx) {
-        if (!VerifyRecords(*tx, height, block_hash, chain, params, seats, vaults,
+        if (!VerifyRecords(*tx, height, block_hash, chain, params, *domain, seats, vaults,
                            checkpoints, heads, nullifiers, out, error)) {
             return false;
         }
@@ -1137,12 +1152,15 @@ bool FlowMeshCheckpointIndex::VerifyTransaction(
         error = "FlowMesh checkpoint index is not active";
         return false;
     }
+    const auto domain{FlowMeshChainDomain(params, error)};
+    if (!domain) return false;
+    if (!HasFlowMeshV1Records(tx)) return true;
     auto checkpoints{m_checkpoints};
     auto heads{m_heads};
     auto nullifiers{m_nullifiers};
     FlowMeshCheckpointBlockDelta ignored;
     ignored.height = candidate_height;
-    return VerifyRecords(tx, candidate_height, uint256{}, chain, params, seats,
+    return VerifyRecords(tx, candidate_height, uint256{}, chain, params, *domain, seats,
                          vaults, checkpoints, heads, nullifiers, ignored,
                          error);
 }
@@ -1157,6 +1175,10 @@ bool FlowMeshCheckpointIndex::ConnectBlock(
     if (!m_history.empty() && delta.height != m_history.back().height + 1) {
         error = "non-contiguous FlowMesh checkpoint block delta";
         return false;
+    }
+    if (delta.checkpoints.empty() && delta.nullifiers.empty() && delta.withdrawal_settlements.empty()) {
+        m_history.push_back(delta); // Preserve canonical anchor and range checks across empty blocks.
+        return true;
     }
 
     auto checkpoints{m_checkpoints};
@@ -1248,6 +1270,10 @@ bool FlowMeshCheckpointIndex::DisconnectBlock(const int height,
         return false;
     }
     const FlowMeshCheckpointBlockDelta& delta{m_history.back()};
+    if (delta.checkpoints.empty() && delta.nullifiers.empty() && delta.withdrawal_settlements.empty()) {
+        m_history.pop_back();
+        return true;
+    }
     auto checkpoints{m_checkpoints};
     auto heads{m_heads};
     auto nullifiers{m_nullifiers};

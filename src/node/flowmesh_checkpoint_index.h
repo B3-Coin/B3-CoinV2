@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -144,7 +145,7 @@ public:
     }
     size_t CheckpointCount() const { return m_checkpoints.size(); }
     size_t NullifierCount() const { return m_nullifiers.size(); }
-    const std::vector<FlowMeshCheckpointBlockDelta>& History() const
+    const std::deque<FlowMeshCheckpointBlockDelta>& History() const
     {
         return m_history;
     }
@@ -199,7 +200,7 @@ private:
 
     bool VerifyRecords(const CTransaction& tx, int candidate_height,
                        const uint256& candidate_block, const CChain& chain,
-                       const Consensus::Params& params,
+                       const Consensus::Params& params, const uint256& domain,
                        const FnSeatIndex& seats,
                        const FlowMeshVaultIndex& vaults,
                        std::map<modern::FlowMeshCheckpointId,
@@ -214,7 +215,7 @@ private:
         m_checkpoints;
     std::map<flowmesh::MarketId, modern::FlowMeshCheckpointId> m_heads;
     std::set<FlowMeshEffectNullifier> m_nullifiers;
-    std::vector<FlowMeshCheckpointBlockDelta> m_history;
+    std::deque<FlowMeshCheckpointBlockDelta> m_history;
 };
 
 /** Active-chain replay/undo driver. */

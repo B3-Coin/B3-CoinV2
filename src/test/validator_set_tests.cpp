@@ -266,4 +266,43 @@ BOOST_FIXTURE_TEST_CASE(chain_level_enumeration_and_reproducibility, BindingFixt
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(stake_disconnect_matches_rebuild_without_rescanning_blocks, BindingFixture)
+{
+    Prepare();
+    auto& chainstate{m_node.chainman->ActiveChainstate()};
+    const CBlockIndex* parent{Tip()};
+    {
+        LOCK(cs_main);
+        auto& stakes{chainstate.ModernStakeTracker()};
+        BOOST_REQUIRE(stakes.Sync(chainstate.m_chain, chainstate.m_blockman, m_node.chainman->GetConsensus(), *parent));
+        BOOST_CHECK_EQUAL(stakes.TrackedOutputs(), 0U);
+    }
+
+    CMutableTransaction stake;
+    stake.vin.emplace_back(COutPoint{m_fund_txid, 0});
+    stake.vout.emplace_back(3 * UNIT, modern::MakeStakeScript(m_vk_a, CScript() << OP_TRUE));
+    stake.vout.emplace_back(m_fund_value / 16 - 3 * UNIT - 100, CScript() << OP_TRUE);
+    BOOST_REQUIRE(SubmitCorridor({stake}));
+    CBlockIndex* disconnected{WITH_LOCK(cs_main, return chainstate.m_chain.Tip())};
+    {
+        LOCK(cs_main);
+        auto& stakes{chainstate.ModernStakeTracker()};
+        BOOST_REQUIRE(stakes.Synced(disconnected->GetBlockHash()));
+        BOOST_CHECK_EQUAL(stakes.TrackedOutputs(), 1U);
+    }
+
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, disconnected));
+    LOCK(cs_main);
+    auto& stakes{chainstate.ModernStakeTracker()};
+    BOOST_REQUIRE(stakes.Synced(parent->GetBlockHash()));
+    node::StakeTracker rebuilt;
+    BOOST_REQUIRE(rebuilt.Sync(chainstate.m_chain, chainstate.m_blockman, m_node.chainman->GetConsensus(), *parent));
+    BOOST_CHECK_EQUAL(stakes.TrackedOutputs(), rebuilt.TrackedOutputs());
+    CAmount warm_total{0};
+    CAmount cold_total{0};
+    BOOST_CHECK(stakes.ActiveWeights(parent->nHeight + 30, warm_total) == rebuilt.ActiveWeights(parent->nHeight + 30, cold_total));
+    BOOST_CHECK_EQUAL(warm_total, cold_total);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

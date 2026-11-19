@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -106,13 +107,12 @@ struct ProducerSchedule {
  *               valid (only a consensus re-bootstrap rule, not in V1, could
  *               resume it); block production continues under Set_e.
  *
- * Recovery model = StakeTracker's: incremental BlockConnected when in step
- * with the parent; anything else (restart, disconnect, gap) marks dirty and
- * the next Sync() rebuilds by walking the modern span from H+1, so restart,
- * reindex and reconstruction reproduce the identical epoch state and
- * finalized tip. REVISABLE_BEFORE_MAINNET: the full-walk rebuild (with BLS
- * re-verification of every certificate and binding) is O(modern span); a
- * persisted snapshot is the recorded follow-up.
+ * Connect and disconnect are incremental within the retained reorg window.
+ * Disconnection restores the prior finality state and reverses the private
+ * stake and binding trackers. Cold loads, missing undo, and experimental
+ * per-epoch fresh keys use the replay path from H+1. The derived tip can
+ * rewind when a certificate carrier disconnects. The separate durable B3
+ * finality pin stays monotone.
  *
  * Fresh lineage (bridge V2, regtest-only knob): when
  * Consensus::Params::fresh_lineage is set, State::fresh carries the fresh
@@ -211,10 +211,16 @@ public:
     void BlockConnected(const CBlock& block, const CBlockIndex& index,
                         const Consensus::Params& params,
                         const BridgeStateIndex* bridge_index = nullptr);
-    void BlockDisconnected(const CBlockIndex& index) { MarkDirty(); }
+    //! Rewind one tracked block or mark dirty when its undo is unavailable.
+    void BlockDisconnected(const CBlockIndex& index);
     void MarkDirty() { m_dirty = true; }
     bool Synced(const uint256& tip_hash) const { return !m_dirty && m_synced_tip == tip_hash; }
     int SyncedHeight() const { return m_synced_height; }
+    //! Diagnostic counters under cs_main. BlocksRead counts this tracker's own Sync reads.
+    uint64_t Rebuilds() const { return m_rebuilds; }
+    uint64_t BlocksRead() const { return m_blocks_read; }
+    uint64_t UndoDisconnects() const { return m_undo_disconnects; }
+    const StakeTracker& Stakes() const { return m_stakes; }
 
     /**
      * Consensus judgement of the certificate (if any) carried by `block`,
@@ -293,11 +299,15 @@ public:
 private:
     //! The V1 projection alone (bootstrap, gated rotation, break).
     State ProjectedV1(int height, const Consensus::Params& params) const;
-    //! Advance the state with one modern-PoS block (h >= M); false on a
+    //! Derive the successor state for one modern-PoS block (h >= M); null on a
     //! certificate that fails (a connected block cannot carry one: corruption).
-    bool ApplyModern(const CBlock& block, const CBlockIndex& index,
-                     const Consensus::Params& params,
-                     const BridgeStateIndex* bridge_index);
+    std::optional<State> ConnectedModernState(
+        const CBlock& block, const CBlockIndex& index, const Consensus::Params& params,
+        const BridgeStateIndex* bridge_index) const;
+    //! Advance the private trackers, retaining undo with the committed step.
+    bool AdvanceBlock(const CBlock& block, const CBlockIndex& index, const CChain* chain,
+                      const BlockManager* blockman, const Consensus::Params& params,
+                      const BridgeStateIndex* bridge_index);
     //! Step the private stake / binding trackers (and, in fresh-key mode,
     //! the fresh key tracker) with one modern-era block.
     bool StepTrackers(const CBlock& block, const CBlockIndex& index, const CChain* chain, const BlockManager* blockman,
@@ -344,6 +354,16 @@ private:
     };
     mutable TipSnapshotMemo m_tip_snapshot;
 
+    struct Undo {
+        uint256 block_hash;
+        //! Corridor blocks do not update the finality state. In a modern
+        //! entry, both epoch histories can be recovered by truncating the
+        //! successor's prefix. Do not retain a growing vector per block.
+        std::optional<State> previous;
+        size_t epoch_count{0};
+        size_t fresh_epoch_count{0};
+    };
+
     State m_state;
     StakeTracker m_stakes;
     FinalityBindingTracker m_bindings;
@@ -352,6 +372,10 @@ private:
     uint256 m_synced_tip{};
     int m_synced_height{-1};
     bool m_dirty{true};
+    std::deque<Undo> m_undo;
+    uint64_t m_rebuilds{0};
+    uint64_t m_blocks_read{0};
+    uint64_t m_undo_disconnects{0};
 };
 
 /**

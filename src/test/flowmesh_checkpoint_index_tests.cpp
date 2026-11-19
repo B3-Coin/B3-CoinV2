@@ -1481,6 +1481,19 @@ BOOST_AUTO_TEST_CASE(replay_and_malformed_delta_application_are_exact)
     BOOST_CHECK(replay.IsNullified(proof_delta.nullifiers[0]));
 
     std::string error;
+    const auto first_delta_address{reinterpret_cast<std::uintptr_t>(&incremental.History().front())};
+    const CBlock ordinary{Block({Tx({})})};
+    const auto ordinary_delta{Verify(incremental, fixture, ordinary, C0 + 2, 0xae)};
+    BOOST_CHECK(ordinary_delta.checkpoints.empty());
+    BOOST_CHECK(ordinary_delta.nullifiers.empty());
+    BOOST_CHECK(ordinary_delta.withdrawal_settlements.empty());
+    Connect(incremental, ordinary_delta);
+    BOOST_CHECK_EQUAL(incremental.ConnectedHeight(), C0 + 2);
+    BOOST_CHECK_EQUAL(reinterpret_cast<std::uintptr_t>(&incremental.History().front()), first_delta_address);
+    BOOST_CHECK(incremental.Head(fixture.market) == replay.Head(fixture.market));
+    BOOST_CHECK(incremental.IsNullified(proof_delta.nullifiers[0]));
+    BOOST_REQUIRE(incremental.DisconnectBlock(C0 + 2, Filled(0xae), error));
+    BOOST_CHECK(incremental.History() == replay.History());
     BOOST_REQUIRE(
         incremental.DisconnectBlock(C0 + 1, Filled(0xa9), error));
     BOOST_REQUIRE(

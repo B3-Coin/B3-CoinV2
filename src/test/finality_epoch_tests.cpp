@@ -398,4 +398,74 @@ BOOST_FIXTURE_TEST_CASE(bridge_readiness_rebuild_and_reorg_are_exact,
         FinalityState(), pins));
 }
 
+BOOST_FIXTURE_TEST_CASE(disconnect_restores_parent_state_without_reading_blocks, FinalityChainFixture)
+{
+    PrepareFinalityChain();
+    ProduceTo(m_M + 7, m_vk_a);
+    const auto before_certificate{FinalityState()};
+    const CBlockIndex* before_tip{Tip()};
+    Produce(m_vk_a, {MakeCertificate(
+        {m_M + 5, 0, before_certificate.next->SetHash()}, *before_certificate.current)});
+    const auto certified{FinalityState()};
+    const CBlockIndex* carrier{Tip()};
+    BOOST_REQUIRE(certified.finalized.has_value());
+
+    ProduceTo(m_M + SCALED_E - 1, m_vk_a);
+    const auto before_rotation{FinalityState()};
+    const CBlockIndex* rotation_parent{Tip()};
+    Produce(m_vk_a);
+    const CBlockIndex* rotated_tip{Tip()};
+    BOOST_REQUIRE_EQUAL(FinalityState().epoch, 1U);
+
+    LOCK(cs_main);
+    auto& chainman{*m_node.chainman};
+    const auto& chain{chainman.ActiveChain()};
+    const auto& params{chainman.GetConsensus()};
+    const auto persisted{chainman.m_blockman.FinalityAnchor()};
+    BOOST_REQUIRE(persisted.has_value());
+
+    FinalityTracker warm;
+    BOOST_REQUIRE(warm.Sync(chain, chainman.m_blockman, params, *rotated_tip));
+    const uint64_t original_reads{warm.BlocksRead()};
+    const uint64_t original_stake_reads{warm.Stakes().BlocksRead()};
+    BOOST_REQUIRE_EQUAL(warm.Rebuilds(), 1U);
+    warm.BlockDisconnected(*rotated_tip);
+    BOOST_CHECK(warm.Synced(rotation_parent->GetBlockHash()));
+    BOOST_CHECK(SameState(warm.Current(), before_rotation));
+    for (const CBlockIndex* disconnected{rotation_parent}; disconnected != before_tip; disconnected = disconnected->pprev) {
+        warm.BlockDisconnected(*disconnected);
+    }
+    BOOST_CHECK(warm.Synced(before_tip->GetBlockHash()));
+    BOOST_CHECK(SameState(warm.Current(), before_certificate));
+    BOOST_CHECK(!warm.PinnedCheckpoint());
+    BOOST_CHECK(chainman.m_blockman.FinalityAnchor() == persisted);
+    BOOST_CHECK_EQUAL(warm.BlocksRead(), original_reads);
+    BOOST_CHECK_EQUAL(warm.Rebuilds(), 1U);
+    BOOST_CHECK_EQUAL(warm.UndoDisconnects(), rotated_tip->nHeight - before_tip->nHeight);
+    BOOST_CHECK_EQUAL(warm.Stakes().BlocksRead(), original_stake_reads);
+    BOOST_CHECK_EQUAL(warm.Stakes().UndoDisconnects(), warm.UndoDisconnects());
+
+    FinalityTracker cold;
+    BOOST_REQUIRE(cold.Sync(chain, chainman.m_blockman, params, *before_tip));
+    BOOST_CHECK(SameState(warm.Current(), cold.Current()));
+    BOOST_REQUIRE(warm.Sync(chain, chainman.m_blockman, params, *carrier));
+    BOOST_CHECK(SameState(warm.Current(), certified));
+    BOOST_CHECK_EQUAL(warm.BlocksRead(), original_reads + 1);
+    BOOST_CHECK_EQUAL(warm.Rebuilds(), 1U);
+
+    Consensus::Params shorter_horizon{params};
+    shorter_horizon.modern_pos->reorg_horizon = 2;
+    FinalityTracker limited;
+    BOOST_REQUIRE(limited.Sync(chain, chainman.m_blockman, shorter_horizon, *rotated_tip));
+    limited.BlockDisconnected(*rotated_tip);
+    limited.BlockDisconnected(*rotation_parent);
+    BOOST_REQUIRE(limited.Synced(rotation_parent->pprev->GetBlockHash()));
+    limited.BlockDisconnected(*rotation_parent->pprev);
+    BOOST_CHECK(!limited.Synced(rotation_parent->pprev->pprev->GetBlockHash()));
+    BOOST_CHECK_EQUAL(limited.UndoDisconnects(), 2U);
+    BOOST_REQUIRE(limited.Sync(chain, chainman.m_blockman, shorter_horizon, *before_tip));
+    BOOST_CHECK_EQUAL(limited.Rebuilds(), 2U);
+    BOOST_CHECK(SameState(limited.Current(), before_certificate));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

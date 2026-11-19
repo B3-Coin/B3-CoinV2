@@ -1938,8 +1938,9 @@ each, each with a failing test first and an evidence bundle.
 | 3 | Native regtest VaultV2 deposit slice | The B3 node accepts explicit native B3 user deposits into a separate regtest vault after A2. `fm2d` pulls contiguous blocks through cookie-authenticated loopback RPC. B3 limits the feed to active blocks under its persisted finality pin and the configured depth. A seat checks the anchor and facts against its local feed before applying a peer's decision. | Owner-approved dedicated regtest vault, locked test coins, fixed genesis seats, depth 30 by default. | `MB1/MB1-B3D-01/20261119-native-vault/` and `MB1/MB1-B3D-01/20261119-native-vault-e2e/` |
 | 4 | Native regtest settlement slice | A3 accepts the type-8/version-2 MPA record only on the opt-in regtest chain. An export worker takes the latest sealed FlowMesh slot from a single pending view and writes its witness outside the agreement loop. B3 verifies the pinned seat quorum, signed native account and totals roots, exact deposit conservation, finalized anchor, and checkpoint sequence and parent. An incremental index keeps cumulative deposits and the checkpoint head by active branch. | One checkpoint per B3 block. Deposit-only, fixed test seats, complete bounded V0 account witnesses. | `MB1/MB1-B3D-02/20261119-native-settlement-final/` |
 | 5 | Native regtest VaultV2 withdrawals | A signed native action debits available balance and adds an immutable withdrawal effect to the certified totals commitment. B3 checks remaining liabilities plus cumulative effects against its indexed deposit prefix. Type-9/version-2 pays one exact receipt from finalized checkpoint custody, records it as paid, and carries locked change. A separate wallet input pays any miner fee. Disconnect discards only the orphaned receipt updates. | Fixed test authority, capped native amounts and effect count, explicit relay. | `MB1/MB1-B3D-03/` |
+| 6 | Warm reorg replay | Modern stake and finality undo one retained block at a time. A shallow disconnect reverses stake changes, restores the previous certificate and producer state, and leaves B3's separately persisted finality pin intact. Ordinary blocks carry their legacy V1 index height markers without cloning the unrelated seat, vault, or checkpoint state. The native qualification keeps the four FlowMesh seats live and pays from VaultV2 again on the replacement branch after 4,096 additional signed B3 blocks. | Bounded in-memory undo through the configured horizon. Cold rebuild and the experimental B-37 fresh-key tracker keep their replay path. | `B0/B0-B3D-01/20261120-native-peer-fork-4096/` and `B0/B0-B3D-01/20261120-native-peer-baseline-4096/` |
 
-### 18.1 Open after step 5
+### 18.1 Open after step 6
 
 - The synchronous b3d authority link (MB1-ADP-07): which validation hook calls
   `OnConnected`/`OnDisconnected` (ConnectTip/DisconnectTip) and which
@@ -1947,9 +1948,9 @@ each, each with a failing test first and an evidence bundle.
 - Production withdrawal caps, pause rules, mature rotating seats and
   Merkle-sum exit proofs remain open. The regtest feed stops on a pin or
   ancestry conflict.
-- Warm checkpoint checks use the indexed prefix without rereading blocks.
-  Startup and reindex rebuild from stored blocks. B0's production replay and
-  large-history timing gates remain open, including inherited finality replay.
+- Warm checkpoint checks use the indexed prefix. B0's durable undo and
+  production-sized shadow replay qualification remain open. Startup and
+  reindex still rebuild from stored blocks.
 - `ChainBlock::seats` goes, or becomes derived, when M7-SEAT-01 defines the
   `SeatChangeFact`; `verify::AnchorProof` is replaced by the core type in
   M7-ADP-02.
