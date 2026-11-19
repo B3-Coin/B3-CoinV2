@@ -97,6 +97,7 @@ int main(int argc, char** argv)
     std::string address{"127.0.0.1"};
     uint64_t mesh_port_base{15'649};
     uint64_t api_port_base{18'800};
+    constexpr uint64_t MAX_PORT{65'535};
     for (int i{1}; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--help" || arg == "-h") return Usage("help");
@@ -112,17 +113,22 @@ int main(int argc, char** argv)
             address = value;
         } else if (arg == "--mesh-port-base") {
             const std::optional<uint64_t> p{ParseU64(value)};
-            if (!p || *p == 0 || *p + seats > 65'535) return Usage("bad mesh port base");
+            if (!p || *p == 0 || *p > MAX_PORT) return Usage("bad mesh port base");
             mesh_port_base = *p;
         } else if (arg == "--api-port-base") {
             const std::optional<uint64_t> p{ParseU64(value)};
-            if (!p || *p == 0 || *p + seats > 65'535) return Usage("bad api port base");
+            if (!p || *p == 0 || *p > MAX_PORT) return Usage("bad api port base");
             api_port_base = *p;
         } else {
             return Usage("unknown option " + std::string{arg});
         }
     }
     if (out_dir.empty()) return Usage("--out is required");
+    if (seats - 1 > MAX_PORT - mesh_port_base) return Usage("mesh port range exceeds 65535");
+    if (seats - 1 > MAX_PORT - api_port_base) return Usage("api port range exceeds 65535");
+    if (mesh_port_base < api_port_base + seats && api_port_base < mesh_port_base + seats) {
+        return Usage("mesh and api port ranges overlap on the same address");
+    }
     const ECC_Context ecc;
     const fs::path out{fs::PathFromString(out_dir)};
     std::error_code ec;

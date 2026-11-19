@@ -226,6 +226,27 @@ def balance_of(state_body, asset_hex):
     return 0
 
 
+def check_keygen_ports(keygen, workdir):
+    # Port 65535 is usable. Validation must use the final seat count in either argument order.
+    valid = os.path.join(workdir, "port-boundary")
+    run([keygen, "--out", valid, "--mesh-port-base", "65532", "--seats", "4"])
+    with open(os.path.join(valid, "genesis.json")) as f:
+        ports = [seat["mesh"]["port"] for seat in json.load(f)["seats"]]
+    if ports != [65532, 65533, 65534, 65535]:
+        raise RuntimeError(f"wrong mesh ports at the range boundary: {ports}")
+
+    bad = os.path.join(workdir, "invalid-ports")
+    for options, reason in (
+        (["--api-port-base", "65530", "--seats", "8"], "api port range exceeds"),
+        (["--seats", "8", "--api-port-base", "65530"], "api port range exceeds"),
+        (["--api-port-base", "18446744073709551615"], "bad api port base"),
+        (["--mesh-port-base", "20000", "--api-port-base", "20001"], "port ranges overlap"),
+    ):
+        result = subprocess.run([keygen, "--out", bad, *options], capture_output=True, text=True)
+        if result.returncode != 2 or reason not in result.stderr or os.path.exists(bad):
+            raise RuntimeError(f"keygen port check {options}: exit {result.returncode}: {result.stderr}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--keygen", required=True)
@@ -237,6 +258,8 @@ def main():
     cluster = Cluster(args)
     steps = []
     try:
+        check_keygen_ports(args.keygen, cluster.work)
+        steps.append("keygen rejects invalid port ranges before writing cluster files")
         for i in range(cluster.k):
             info = cluster.start(i)
             steps.append(f"seat {i} ready on api {info['api_port']} mesh {info['mesh_port']}")
