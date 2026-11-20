@@ -84,6 +84,8 @@ public:
     size_t TrackedOutputs() const { return m_stakes.size(); }
 
 private:
+    friend class FinalityTracker;
+
     struct Entry {
         CAmount amount{0};
         ValidatorKey key{};

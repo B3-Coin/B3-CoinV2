@@ -44,6 +44,11 @@
 #include <modern/asset_validation.h>
 #include <modern/mpa.h>
 #include <node/fm2_regtest_checkpoint.h>
+#ifdef B3_REGTEST_SETTLEMENT
+#include <node/flowmesh_checkpoint_index.h>
+#include <node/flowmesh_vault_index.h>
+#include <node/fn_seat_index.h>
+#endif
 #endif
 #include <modern/pos_v1.h>
 #include <modern/withdrawal_tree.h>
@@ -7813,17 +7818,32 @@ static RPCHelpMan getfm2regtestreplaymetrics()
     const std::vector<RPCResult> counters{
         {RPCResult::Type::NUM, "rebuilds", "Historical index rebuilds in this process"},
         {RPCResult::Type::NUM, "blocks_read", "Blocks read by tracker synchronization"},
-        {RPCResult::Type::NUM, "undo_disconnects", "Tips disconnected using in-memory undo"},
+        {RPCResult::Type::NUM, "undo_disconnects", "Tips disconnected using retained undo"},
     };
     return RPCHelpMan{
         "getfm2regtestreplaymetrics",
-        "Read diagnostic counters for warm finality and stake rollback on the configured FlowMesh regtest chain.\n",
+        "Read diagnostic counters for derived-state replay and rollback on the configured FlowMesh regtest chain.\n",
         {},
         RPCResult{RPCResult::Type::OBJ, "", "",
                   {
                       {RPCResult::Type::NUM, "height", "Active B3 tip height"},
                       {RPCResult::Type::OBJ, "finality", "Finality tracker counters", counters},
                       {RPCResult::Type::OBJ, "stake", "Stake tracker counters used by modern finality", counters},
+                      {RPCResult::Type::OBJ, "vault", "Native VaultV2 counters", {{RPCResult::Type::NUM, "blocks_read", "Blocks read to synchronize VaultV2"}}},
+                      {RPCResult::Type::OBJ, "auxiliary", "Blocks read by other derived trackers",
+                       {
+                           {RPCResult::Type::NUM, "bridge", "Bridge state"},
+                           {RPCResult::Type::NUM, "fn_seats", "FN seats"},
+                           {RPCResult::Type::NUM, "legacy_checkpoints", "Legacy FlowMesh checkpoints"},
+                           {RPCResult::Type::NUM, "legacy_vault", "Legacy FlowMesh vault"},
+                       }},
+                      {RPCResult::Type::OBJ, "durable_undo", "Derived undo file counters for this process",
+                       {
+                           {RPCResult::Type::NUM, "loads", "Successful restores"},
+                           {RPCResult::Type::NUM, "writes", "Successful file replacements"},
+                           {RPCResult::Type::NUM, "rejected", "Files ignored after validation failed"},
+                           {RPCResult::Type::NUM, "restored_height", "Last restored height, or -1"},
+                       }},
                   }},
         RPCExamples{HelpExampleCli("getfm2regtestreplaymetrics", "")},
         [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
@@ -7843,6 +7863,22 @@ static RPCHelpMan getfm2regtestreplaymetrics()
             result.pushKV("height", chainstate.m_chain.Height());
             result.pushKV("finality", counters_json(finality));
             result.pushKV("stake", counters_json(finality.Stakes()));
+            UniValue vault{UniValue::VOBJ};
+            vault.pushKV("blocks_read", chainstate.Fm2RegtestCheckpoints().BlocksRead());
+            result.pushKV("vault", std::move(vault));
+            UniValue auxiliary{UniValue::VOBJ};
+            auxiliary.pushKV("bridge", chainstate.ModernBridgeState().BlocksRead());
+            auxiliary.pushKV("fn_seats", chainstate.ModernFnSeats().BlocksRead());
+            auxiliary.pushKV("legacy_checkpoints", chainstate.ModernFlowMeshCheckpoints().BlocksRead());
+            auxiliary.pushKV("legacy_vault", chainstate.ModernFlowMeshVaults().BlocksRead());
+            result.pushKV("auxiliary", std::move(auxiliary));
+            const auto stats{chainstate.GetFm2DurableUndoStats()};
+            UniValue undo{UniValue::VOBJ};
+            undo.pushKV("loads", stats.loads);
+            undo.pushKV("writes", stats.writes);
+            undo.pushKV("rejected", stats.rejected);
+            undo.pushKV("restored_height", stats.restored_height);
+            result.pushKV("durable_undo", std::move(undo));
             return result;
         },
     };

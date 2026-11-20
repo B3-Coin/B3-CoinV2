@@ -23,6 +23,8 @@
 
 class CBlockIndex;
 class CChain;
+class DataStream;
+class SpanReader;
 class Chainstate;
 namespace node { class BlockManager; }
 
@@ -128,6 +130,7 @@ public:
         int flowmesh_activation_height) const;
 
     void Clear();
+    bool HasStateChangingHistory() const { return m_state_changing_blocks != 0; }
     int ConnectedHeight() const
     {
         return m_history.empty() ? -1 : m_history.back().height;
@@ -163,12 +166,16 @@ private:
     std::map<COutPoint, FlowMeshVaultRecord> m_live;
     std::map<flowmesh::VaultId, FlowMeshMarketRecord> m_markets;
     std::deque<FlowMeshVaultBlockDelta> m_history;
+    size_t m_state_changing_blocks{0};
 };
 
 /** Active-chain A3 replay/undo driver. */
 class FlowMeshVaultTracker
 {
 public:
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const;
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params);
+    uint64_t BlocksRead() const { return m_blocks_read; }
     bool Sync(const CChain& chain, const BlockManager& blockman,
               const Consensus::Params& params, const CBlockIndex& target);
     void BlockConnected(const CBlock& block, const CBlockIndex& index,
@@ -190,6 +197,7 @@ private:
     uint256 m_synced_tip;
     int m_synced_height{-1};
     bool m_dirty{true};
+    uint64_t m_blocks_read{0};
 };
 
 /**

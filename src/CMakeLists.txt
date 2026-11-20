@@ -297,6 +297,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/finality_signature.cpp
   node/finality_transport.cpp
   node/finality_tracker.cpp
+  node/finality_warm_state.cpp
   node/validator_set.cpp
   node/stake_registry.cpp
   node/stake_tracker.cpp

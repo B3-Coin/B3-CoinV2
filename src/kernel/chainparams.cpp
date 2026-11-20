@@ -1086,6 +1086,7 @@ public:
             }
             if (b3.flowmesh_test) {
                 consensus.fm2_regtest_checkpoint_authority = b3.fm2_checkpoint_authority;
+                consensus.fm2_durable_undo_config = b3.fm2_durable_undo_config;
                 // Four deterministic functional-test wallets share the
                 // synthetic historical population. Every right is unique and
                 // raw-byte sorted, exactly like a sealed mainnet manifest.

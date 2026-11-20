@@ -613,6 +613,13 @@ protected:
     //! Lazily created A3+ FlowMesh checkpoint/effect-nullifier tracker.
     std::unique_ptr<node::FlowMeshCheckpointTracker> m_flowmesh_checkpoints GUARDED_BY(::cs_main);
     std::unique_ptr<node::Fm2RegtestCheckpointIndex> m_fm2_regtest_checkpoints GUARDED_BY(::cs_main);
+    uint64_t m_fm2_undo_loads GUARDED_BY(::cs_main){0};
+    uint64_t m_fm2_undo_writes GUARDED_BY(::cs_main){0};
+    uint64_t m_fm2_undo_rejected GUARDED_BY(::cs_main){0};
+    int m_fm2_undo_restored_height GUARDED_BY(::cs_main){-1};
+    uint256 m_fm2_undo_written_tip GUARDED_BY(::cs_main);
+    void LoadFm2DerivedUndo(const CBlockIndex& tip) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void SaveFm2DerivedUndo(const CBlockIndex& tip) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Lazily created A3+ DEX_VAULT history; see ModernFlowMeshVaults().
     std::unique_ptr<node::FlowMeshVaultTracker> m_flowmesh_vaults GUARDED_BY(::cs_main);
     //! Lazily created, replayable type-10 bridge light-client/nullifier state.
@@ -651,6 +658,16 @@ public:
     //! Derived checkpoint heads, history and effect nullifiers.
     node::FlowMeshCheckpointTracker& ModernFlowMeshCheckpoints() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     node::Fm2RegtestCheckpointIndex& Fm2RegtestCheckpoints() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    struct Fm2DurableUndoStats {
+        uint64_t loads;
+        uint64_t writes;
+        uint64_t rejected;
+        int restored_height;
+    };
+    Fm2DurableUndoStats GetFm2DurableUndoStats() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return {m_fm2_undo_loads, m_fm2_undo_writes, m_fm2_undo_rejected, m_fm2_undo_restored_height};
+    }
     //! Derived, rebuildable DEX_VAULT creation/spend history by anchor.
     node::FlowMeshVaultTracker& ModernFlowMeshVaults() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Derived Ethereum light-client, execution-anchor, mint and withdrawal state.

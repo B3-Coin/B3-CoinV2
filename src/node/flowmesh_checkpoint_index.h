@@ -25,6 +25,8 @@
 
 class CBlockIndex;
 class CChain;
+class DataStream;
+class SpanReader;
 
 namespace node {
 
@@ -134,6 +136,7 @@ public:
     bool DisconnectBlock(int height, const uint256& block_hash,
                          std::string& error);
     void Clear();
+    bool HasStateChangingHistory() const { return m_state_changing_blocks != 0; }
 
     int ConnectedHeight() const
     {
@@ -216,12 +219,16 @@ private:
     std::map<flowmesh::MarketId, modern::FlowMeshCheckpointId> m_heads;
     std::set<FlowMeshEffectNullifier> m_nullifiers;
     std::deque<FlowMeshCheckpointBlockDelta> m_history;
+    size_t m_state_changing_blocks{0};
 };
 
 /** Active-chain replay/undo driver. */
 class FlowMeshCheckpointTracker
 {
 public:
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const;
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params);
+    uint64_t BlocksRead() const { return m_blocks_read; }
     bool Sync(const CChain& chain, const BlockManager& blockman,
               const Consensus::Params& params, const FnSeatIndex& seats,
               const FlowMeshVaultIndex& vaults,
@@ -249,6 +256,7 @@ private:
     uint256 m_synced_tip;
     int m_synced_height{-1};
     bool m_dirty{true};
+    uint64_t m_blocks_read{0};
 };
 
 std::optional<FlowMeshEffectNullifier> FlowMeshNullifierForProof(

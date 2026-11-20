@@ -24,6 +24,8 @@
 
 class CBlockIndex;
 class CChain;
+class DataStream;
+class SpanReader;
 namespace node { class BlockManager; }
 
 namespace node {
@@ -123,6 +125,7 @@ public:
         const CChain& chain, int first_height, int candidate_height,
         const Consensus::Params& params, std::string& error) const;
     void Clear();
+    bool HasStateChangingHistory() const { return m_state_changing_blocks != 0; }
 
     int ConnectedHeight() const
     {
@@ -140,6 +143,7 @@ private:
     std::map<COutPoint, FnSeatRecord> m_by_outpoint;
     std::map<FnSeatBlsKey, COutPoint> m_owner_of_key;
     std::deque<FnSeatBlockDelta> m_history;
+    size_t m_state_changing_blocks{0};
     //! Heights where post-block membership crosses the four-seat boundary.
     std::vector<std::pair<int, bool>> m_readiness_transitions;
     mutable std::map<uint256, FnSeatSnapshot> m_snapshots;
@@ -149,6 +153,9 @@ private:
 class FnSeatTracker
 {
 public:
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const;
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params);
+    uint64_t BlocksRead() const { return m_blocks_read; }
     bool Sync(const CChain& chain, const BlockManager& blockman,
               const Consensus::Params& params, const CBlockIndex& target);
     void BlockConnected(const CBlock& block, const CBlockIndex& index,
@@ -175,6 +182,7 @@ private:
     uint256 m_synced_tip;
     int m_synced_height{-1};
     bool m_dirty{true};
+    uint64_t m_blocks_read{0};
 };
 
 } // namespace node

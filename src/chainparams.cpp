@@ -13,6 +13,7 @@
 #include <consensus/params.h>
 #include <crypto/sha256.h>
 #include <deploymentinfo.h>
+#include <hash.h>
 #include <logging.h>
 #include <span.h>
 #include <tinyformat.h>
@@ -635,7 +636,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     // the H1/H2 chain-health knobs (finality dependency section 5): like
     // -b3bridgepins they only ever apply to the FlowMesh regtest.
     for (const char* knob : {"-b3freshlineageheight", "-b3freshmaxepochextension", "-b3freshkeyheight",
-                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth"}) {
+                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth", "-b3fm2durableundo"}) {
         if (args.IsArgSet(knob) &&
             !(args.GetBoolArg("-b3modernregtest", false) &&
               args.GetBoolArg("-b3flowmeshtest", false))) {
@@ -730,6 +731,26 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
             }
             b3.h2_checkpoints.emplace_back(*height, *hash);
         }
+#ifdef B3_REGTEST_SETTLEMENT
+        if (args.GetBoolArg("-b3fm2durableundo", false)) {
+            if (!b3.fm2_checkpoint_authority) {
+                throw std::runtime_error("-b3fm2durableundo requires -b3fm2checkpointauth");
+            }
+            for (const char* knob : {"-b3bridgepins", "-b3freshlineageheight", "-b3freshmaxepochextension",
+                                     "-b3freshkeyheight", "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint"}) {
+                if (args.IsArgSet(knob)) {
+                    throw std::runtime_error(strprintf("-b3fm2durableundo does not support %s", knob));
+                }
+            }
+            auto config{TaggedHash("B3/FlowMeshV2/DurableUndoConfig")};
+            config << *b3.fm2_checkpoint_authority << b3.corridor_length << b3.corridor_spacing << b3.corridor_reward
+                   << b3.block_interval << b3.round_seconds << b3.epoch_length << b3.checkpoint_interval
+                   << b3.checkpoint_depth << b3.max_epoch_extension << b3.min_finality_set << b3.reorg_horizon
+                   << b3.min_stake_amount << b3.modern_reward << b3.halving_interval << b3.treasury_percent << b3.treasury_script
+                   << HasTestOption(args, "bip94") << args.GetArgs("-testactivationheight") << args.GetArgs("-vbparams");
+            b3.fm2_durable_undo_config = config.GetHash();
+        }
+#endif
         options.b3_modern = b3;
     }
     if (HasTestOption(args, "bip94")) options.enforce_bip94 = true;
@@ -815,7 +836,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
     // The H1/H2 chain-health knobs too: no other network sets h1 or adds a
     // modern checkpoint through them.
     for (const char* knob : {"-b3freshlineageheight", "-b3freshmaxepochextension", "-b3freshkeyheight",
-                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth"}) {
+                             "-b3h1height", "-b3h1escaperounds", "-b3h2checkpoint", "-b3fm2checkpointauth", "-b3fm2durableundo"}) {
         if (chain != ChainType::REGTEST && args.IsArgSet(knob)) {
             throw std::runtime_error(strprintf("%s is regtest-only", knob));
         }

@@ -293,6 +293,8 @@ struct Params {
     bool fm2_regtest_vault{false};
     //! Local regtest configuration commits to the one V2 domain and seat set.
     std::optional<uint256> fm2_regtest_checkpoint_authority;
+    //! Opt-in local restart state, qualified by the supported regtest configuration.
+    std::optional<uint256> fm2_durable_undo_config;
     /**
      * First height at which bridge-backed asset burns may create Ethereum
      * withdrawal leaves. This is deliberately independent from the inbound

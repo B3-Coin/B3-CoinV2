@@ -34,6 +34,8 @@
 
 class CBlockIndex;
 class CChain;
+class DataStream;
+class SpanReader;
 
 namespace node {
 
@@ -966,6 +968,10 @@ private:
     //! Unit tests seed reserve ledgers directly (a funded ledger under a
     //! hand-built delta that skips the deposits, or an arbitrary transit).
     friend struct BridgeStateIndexTestAccess;
+    friend class BridgeStateTracker;
+
+    //! The accepted V1 operations record effects that persist until undone.
+    bool HasV1Effects() const;
 
     std::optional<BridgeLightClientSnapshot> FinalizedSnapshot(
         int finalized_b3_height, bool v2_store) const;
@@ -1058,6 +1064,9 @@ std::optional<uint8_t> FinalityBridgeFlagsV2(
 class BridgeStateTracker
 {
 public:
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const;
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params);
+    uint64_t BlocksRead() const { return m_blocks_read; }
     bool Sync(const CChain& chain, const BlockManager& blockman,
               const Consensus::Params& params, const CBlockIndex& target);
     void BlockConnected(const CBlock& block, const CBlockIndex& index,
@@ -1079,6 +1088,7 @@ private:
     uint256 m_synced_tip{};
     int m_synced_height{-1};
     bool m_dirty{true};
+    uint64_t m_blocks_read{0};
 };
 
 } // namespace node

@@ -4,6 +4,8 @@
 
 #include <node/flowmesh_vault_index.h>
 
+#include <node/b3_regtest_empty_index.h>
+
 #include <chain.h>
 #include <consensus/era.h>
 #include <logging.h>
@@ -318,7 +320,8 @@ bool FlowMeshVaultIndex::ConnectBlock(const FlowMeshVaultBlockDelta& delta,
     }
     m_live = std::move(next);
     m_markets = std::move(next_markets);
-    m_history.push_back(delta); // empty A2+ blocks are consensus history too
+    m_history.push_back(delta);
+    ++m_state_changing_blocks;
     return true;
 }
 
@@ -365,6 +368,7 @@ bool FlowMeshVaultIndex::DisconnectBlock(const int height,
     m_live = std::move(previous);
     m_markets = std::move(previous_markets);
     m_history.pop_back();
+    --m_state_changing_blocks;
     return true;
 }
 
@@ -548,6 +552,7 @@ void FlowMeshVaultIndex::Clear()
     m_live.clear();
     m_markets.clear();
     m_history.clear();
+    m_state_changing_blocks = 0;
 }
 
 bool FlowMeshVaultTracker::ApplyBlock(const CBlock& block,
@@ -566,6 +571,34 @@ bool FlowMeshVaultTracker::ApplyBlock(const CBlock& block,
         m_dirty = true;
         return false;
     }
+    return true;
+}
+
+bool FlowMeshVaultTracker::EncodeRegtestWarmState(
+    DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const
+{
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params) ||
+        !Synced(tip.GetBlockHash()) || m_index.HasStateChangingHistory()) return false;
+    EncodeRegtestEmptyIndex(out, tip, *params.asset_activation_height);
+    return true;
+}
+
+bool FlowMeshVaultTracker::RestoreRegtestWarmState(
+    SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params)
+{
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params)) return false;
+    FlowMeshVaultIndex restored;
+    std::string error;
+    if (!RestoreRegtestEmptyIndex(in, tip, *params.asset_activation_height, [&](const CBlockIndex& block) {
+            FlowMeshVaultBlockDelta delta;
+            delta.height = block.nHeight;
+            delta.block_hash = block.GetBlockHash();
+            return restored.ConnectBlock(delta, error);
+        })) return false;
+    m_index = std::move(restored);
+    m_synced_tip = tip.GetBlockHash();
+    m_synced_height = tip.nHeight;
+    m_dirty = false;
     return true;
 }
 
@@ -600,6 +633,7 @@ bool FlowMeshVaultTracker::Sync(const CChain& chain,
     for (int height{start}; height <= target.nHeight; ++height) {
         const CBlockIndex* index{chain[height]};
         CBlock block;
+        ++m_blocks_read;
         if (index == nullptr || !blockman.ReadBlock(block, *index)) {
             LogWarning(
                 "FlowMeshVaultTracker: cannot read A2+ block at height %d; index unavailable",

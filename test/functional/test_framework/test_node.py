@@ -307,11 +307,8 @@ class TestNode():
         if self.start_perf:
             self._start_perf()
 
-    def wait_for_rpc_connection(self, *, wait_for_import=True):
+    def wait_for_rpc_connection(self, *, wait_for_import=True, poll_per_s=4):
         """Sets up an RPC connection to the bitcoind process. Returns False if unable to connect."""
-        # Poll at a rate of four times per second
-        poll_per_s = 4
-
         suppressed_errors = collections.defaultdict(int)
         latest_error = None
         def suppress_error(category: str, e: Exception):

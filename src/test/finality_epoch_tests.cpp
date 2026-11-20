@@ -14,6 +14,7 @@
 #include <modern/finality_schedule.h>
 #include <node/finality_tracker.h>
 #include <node/validator_set.h>
+#include <streams.h>
 #include <test/util/finality_fixture.h>
 #include <validation.h>
 
@@ -429,6 +430,47 @@ BOOST_FIXTURE_TEST_CASE(disconnect_restores_parent_state_without_reading_blocks,
     const uint64_t original_reads{warm.BlocksRead()};
     const uint64_t original_stake_reads{warm.Stakes().BlocksRead()};
     BOOST_REQUIRE_EQUAL(warm.Rebuilds(), 1U);
+
+    auto cache_params{params};
+    cache_params.fm2_regtest_vault = true;
+    cache_params.fm2_regtest_checkpoint_authority = uint256::ONE;
+    DataStream bytes;
+    BOOST_REQUIRE(warm.EncodeRegtestWarmState(bytes, *rotated_tip, cache_params));
+    BOOST_REQUIRE(!bytes.empty());
+    const auto expected_state{warm.Current()};
+    const auto expected_bindings{warm.Bindings().Index().All()};
+    const size_t expected_stakes{warm.Stakes().TrackedOutputs()};
+    const auto restore{[&](const DataStream& input, const CBlockIndex& target, const Consensus::Params& config) {
+        SpanReader reader{std::span{input.data(), input.size()}};
+        return warm.RestoreRegtestWarmState(reader, target, config);
+    }};
+    BOOST_REQUIRE(restore(bytes, *rotated_tip, cache_params));
+    BOOST_CHECK(SameState(warm.Current(), expected_state));
+    BOOST_CHECK(warm.Bindings().Index().All() == expected_bindings);
+    BOOST_CHECK_EQUAL(warm.Stakes().TrackedOutputs(), expected_stakes);
+    BOOST_CHECK_EQUAL(warm.BlocksRead(), original_reads);
+    BOOST_CHECK_EQUAL(warm.Stakes().BlocksRead(), original_stake_reads);
+    BOOST_CHECK_EQUAL(warm.Rebuilds(), 1U);
+    BOOST_CHECK(!restore(bytes, *rotation_parent, cache_params));
+    auto incompatible{cache_params};
+    ++incompatible.modern_pos->checkpoint_depth;
+    BOOST_CHECK(!restore(bytes, *rotated_tip, incompatible));
+    incompatible = cache_params;
+    incompatible.fresh_lineage.emplace();
+    BOOST_CHECK(!restore(bytes, *rotated_tip, incompatible));
+
+    auto trailing{bytes};
+    trailing << uint8_t{0};
+    BOOST_CHECK(!restore(trailing, *rotated_tip, cache_params));
+    auto broken_hash{bytes};
+    const uint256 hash{rotation_parent->GetBlockHash()};
+    const auto expected_hash{std::as_bytes(std::span{hash.data(), hash.size()})};
+    const auto at{std::search(broken_hash.begin(), broken_hash.end(), expected_hash.begin(), expected_hash.end())};
+    BOOST_REQUIRE(at != broken_hash.end());
+    *at ^= std::byte{1};
+    BOOST_CHECK(!restore(broken_hash, *rotated_tip, cache_params));
+    BOOST_CHECK(SameState(warm.Current(), expected_state));
+
     warm.BlockDisconnected(*rotated_tip);
     BOOST_CHECK(warm.Synced(rotation_parent->GetBlockHash()));
     BOOST_CHECK(SameState(warm.Current(), before_rotation));

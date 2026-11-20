@@ -4949,6 +4949,7 @@ bool Chainstate::FlushStateToDisk(
     assert(this->CanFlushToDisk());
     std::set<int> setFilesToPrune;
     bool full_flush_completed = false;
+    [[maybe_unused]] bool block_files_flushed = false;
 
     [[maybe_unused]] const size_t coins_count{CoinsTip().GetCacheSize()};
     [[maybe_unused]] const size_t coins_mem_usage{CoinsTip().DynamicMemoryUsage()};
@@ -5049,8 +5050,9 @@ bool Chainstate::FlushStateToDisk(
                         return FatalError(m_chainman.GetNotifications(), state,
                                           _("Failed to flush block and undo data before persisting the finality pin."));
                     }
-                } else if (!m_blockman.FlushChainstateBlockFile(m_chain.Height())) {
-                    LogWarning("%s: Failed to flush block file.\n", __func__);
+                } else {
+                    block_files_flushed = m_blockman.FlushChainstateBlockFile(m_chain.Height());
+                    if (!block_files_flushed) LogWarning("%s: Failed to flush block file.\n", __func__);
                 }
             }
 
@@ -5094,6 +5096,14 @@ bool Chainstate::FlushStateToDisk(
         }
     }
     if (full_flush_completed) {
+#ifdef B3_REGTEST_SETTLEMENT
+        // Persist derived undo after the block files, block index and coins
+        // have reached the same tip. A finality vote's barrier stays small.
+        if (block_files_flushed && m_chainman.GetConsensus().fm2_durable_undo_config) {
+            const CBlockIndex* tip{m_chain.Tip()};
+            if (tip && CoinsTip().GetBestBlock() == tip->GetBlockHash()) SaveFm2DerivedUndo(*tip);
+        }
+#endif
         if (m_chainman.m_options.signals) {
             // Update best block in wallet (so we can detect restored wallets).
             m_chainman.m_options.signals->ChainStateFlushed(this->GetRole(), GetLocator(m_chain.Tip()));
@@ -7932,6 +7942,7 @@ bool Chainstate::LoadChainTip()
     m_chain.SetTip(*pindex);
 #ifdef B3_REGTEST_SETTLEMENT
     if (const auto& consensus{m_chainman.GetConsensus()}; consensus.fm2_regtest_checkpoint_authority) {
+        if (consensus.fm2_durable_undo_config) LoadFm2DerivedUndo(*pindex);
         std::string error;
         if (!Fm2RegtestCheckpoints().Sync(m_chain, m_blockman, consensus, *pindex, error)) {
             LogError("Cannot load the regtest checkpoint index: %s\n", error);

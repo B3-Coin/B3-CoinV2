@@ -5,6 +5,7 @@
 """Exercise FlowMesh V2 vault deposits, settlement and withdrawals on native B3 regtest."""
 
 import json
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -16,7 +17,8 @@ from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, FlowMeshRele
 from test_framework.authproxy import AuthServiceProxy, JSONRPCException
 from test_framework.messages import CTransaction, CTxOut, tx_from_hex
 from test_framework.test_framework import SkipTest
-from test_framework.util import assert_equal, assert_raises_rpc_error, p2p_port, rpc_port
+from test_framework.test_node import TestNode
+from test_framework.util import PortSeed, assert_equal, assert_raises_rpc_error, initialize_datadir, p2p_port, rpc_port
 
 
 NATIVE_DEPTH = 2  # Less than the fixture's finality checkpoint depth (3).
@@ -28,6 +30,9 @@ NUM_SEATS = 4
 FM2_TOOLS = ("fm2d", "fm2-keygen", "fm2-cli")
 CHECKPOINT_LINK_BYTES = 8 + 32  # sequence and previous checkpoint hash
 SLOT_HEADER_BYTES = 366
+FINALITY_FIELDS = ("epoch", "epoch_start", "finalized", "handover_certified", "lineage_broken", "validator_set")
+DURABLE_UNDO_FILE = Path("blocks") / "fm2-derived-undo.dat"
+COLD_RPC_POLLS_PER_SECOND = 100
 
 
 class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
@@ -52,6 +57,18 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
                             help="measure consensus selection of a heavier peer branch with debug-only index checks disabled")
         parser.add_argument("--require-replay-metrics", action="store_true",
                             help="require the native replay counters during the peer-fork test")
+        parser.add_argument("--save-cold-dataset", type=Path,
+                            help="save the closed synthetic regtest chain and FlowMesh journals for cold-start comparison")
+        parser.add_argument("--cold-dataset", type=Path,
+                            help="compare process startup and continue custody on a copy of a saved synthetic regtest fixture")
+        parser.add_argument("--cold-baseline-bindir", type=Path,
+                            help="directory containing the predecessor B3 daemon for the startup comparison")
+        parser.add_argument("--cold-metrics", type=Path,
+                            help="write the cold-start and first fork measurements to this JSON path")
+        parser.add_argument("--cold-corrupt", action="store_true",
+                            help="also check replay recovery from a corrupt derived-state file in an isolated copy")
+        parser.add_argument("--cold-invalidate", action="store_true",
+                            help="also check snapshot persistence after disconnecting one block without a replacement")
 
     def skip_test_if_missing_module(self):
         super().skip_test_if_missing_module()
@@ -66,6 +83,21 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             raise AssertionError("--history-metrics and --peer-fork require --history-blocks")
         if self.options.require_replay_metrics and not self.options.peer_fork:
             raise AssertionError("--require-replay-metrics requires --peer-fork")
+        if self.options.save_cold_dataset is not None:
+            if self.options.history_blocks is None:
+                raise AssertionError("--save-cold-dataset requires --history-blocks")
+            destination = self.options.save_cold_dataset.resolve()
+            if destination.exists() or destination.is_relative_to(Path(self.options.tmpdir).resolve()):
+                raise AssertionError("The cold dataset destination must be new and outside the test directory")
+        if self.options.cold_dataset is not None:
+            if self.options.history_blocks is not None or self.options.cold_baseline_bindir is None:
+                raise AssertionError("--cold-dataset requires --cold-baseline-bindir and cannot generate a history")
+            if self.options.usecli:
+                raise AssertionError("Cold-start timings require direct RPC")
+            self.options.withdrawals = True
+        elif (self.options.cold_baseline_bindir is not None or self.options.cold_metrics is not None or
+              self.options.cold_corrupt or self.options.cold_invalidate):
+            raise AssertionError("Cold-start options require --cold-dataset")
         if self.options.withdrawals:
             self.options.settlement = True
         if self.options.settlement and not self.config["components"].getboolean("ENABLE_REGTEST_SETTLEMENT", fallback=False):
@@ -79,6 +111,35 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             if self.options.fm2bindir is not None:
                 raise AssertionError(reason)
             raise SkipTest(f"{reason}. Build fm2_all or provide --fm2bindir.")
+
+    def setup_chain(self):
+        if self.options.cold_dataset is None:
+            super().setup_chain()
+            return
+
+        self.dataset = self.options.cold_dataset.resolve()
+        self.saved = json.loads((self.dataset / "dataset.json").read_text())
+        assert_equal((self.saved["version"], self.saved["chain"]), (1, "regtest"))
+        authority = self.saved["checkpoint_authority"]
+        assert_equal(len(bytes.fromhex(authority)), 32)
+        PortSeed.n = self.saved["port_seed"]
+        self.mock_time = self.saved["mock_time"]
+        self.cold_args = [
+            *B3_ARGS, "-checkblockindex=0", f"-mocktime={self.mock_time}", f"-b3fm2checkpointauth={authority}",
+        ]
+        self.extra_args = [[*self.cold_args, "-b3fm2durableundo"] for _ in range(self.num_nodes)]
+        super().setup_chain()
+        tmpdir = Path(self.options.tmpdir)
+        for i in range(self.num_nodes):
+            shutil.copytree(self.dataset / f"node{i}" / "regtest", tmpdir / f"node{i}" / "regtest")
+        shutil.copytree(self.dataset / "flowmesh2", tmpdir / "flowmesh2")
+
+    def setup_network(self):
+        if self.options.cold_dataset is None:
+            super().setup_network()
+        else:
+            # Cold measurements have no peers and use copies of the same stopped chain.
+            self.add_nodes(self.num_nodes, self.extra_args)
 
     def fm2_path(self, tool):
         return self.fm2bindir / (tool + self.fm2_suffix)
@@ -205,7 +266,6 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         pins = [line.split("=", 1)[1] for line in keygen_output.splitlines() if line.startswith("checkpoint_auth=")]
         assert_equal(len(pins), 1)
         assert_equal(len(bytes.fromhex(pins[0])), 32)
-        self.checkpoint_output = self.work / "checkpoint.json"
         for args in self.extra_args:
             args.append(f"-b3fm2checkpointauth={pins[0]}")
         self.stop_nodes()
@@ -216,10 +276,14 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
 
     def run_test(self):
         self.work = Path(self.options.tmpdir) / "flowmesh2"
-        self.work.mkdir()
         self.keys = self.work / "keys"
         self.genesis = self.keys / "genesis.json"
         self.pins = self.work / "pins.json"
+        self.checkpoint_output = self.work / "checkpoint.json"
+        if self.options.cold_dataset is not None:
+            self.run_cold_test()
+            return
+        self.work.mkdir()
 
         n0 = self.nodes[0]
         vault = n0.getfm2regtestvault()
@@ -252,7 +316,9 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         finally:
             for seat in list(self.seats):
                 self.stop_seat(seat)
-        if withdrawal is not None:
+        if self.options.save_cold_dataset is not None:
+            self.save_cold_dataset(n0, vault, account, *withdrawal)
+        elif withdrawal is not None:
             self.check_withdrawal_recovery(n0, *withdrawal)
         elif checkpoints is not None:
             self.check_checkpoint_recovery(n0, *checkpoints)
@@ -622,14 +688,22 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             stop.wait(0.001)
         return samples
 
-    def measure_heavier_branch(self, n0, label, vault, account, checkpoint, withdrawal):
+    def measure_heavier_branch(self, n0, label, vault, account, checkpoint, withdrawal, *, restored_tip=None):
         majority = self.nodes[1:]
-        fork_height = n0.getblockcount()
-        fork_point = n0.getbestblockhash()
+        fork_height = restored_tip["height"] - 1 if restored_tip is not None else n0.getblockcount()
+        fork_point = n0.getblockhash(fork_height)
         before = self.heights()
         self.log.info("%s history: build two native B3 branches from height %d with live seats", label, fork_height)
         self.disconnect_nodes(1, 0)
-        self.mine_pos_blocks(1, nodes=[n0])
+        if restored_tip is None:
+            self.mine_pos_blocks(1, nodes=[n0])
+        else:
+            # Build the replacement on the fixture peers. The measured node
+            # keeps its restored tip and switches by normal block validation.
+            assert_equal(n0.getbestblockhash(), restored_tip["hash"])
+            for node in majority:
+                node.invalidateblock(restored_tip["hash"])
+            self.set_chain_time(self.mock_time + 1)
         old_tip = n0.getbestblockhash()
         orphan_height = fork_height + 1
         assert_equal(n0.getblockcount(), orphan_height)
@@ -671,13 +745,19 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         replay_replaced = [self.replay_metrics(node) for node in self.nodes]
         replay = self.replay_delta(replay_before, replay_replaced)
         if replay is None:
-            assert not self.options.require_replay_metrics, "Native replay metrics RPC is required"
+            assert not (self.options.require_replay_metrics or restored_tip is not None), "Native replay metrics RPC is required"
         else:
             for index, trackers in enumerate(replay):
                 for name, tracker in trackers.items():
                     assert tracker["rebuilds"] == 0, f"Node {index} rebuilt {name} state during the peer fork: {tracker}"
                     assert tracker["blocks_read"] == 0, f"Node {index} reread {name} history during the peer fork: {tracker}"
                     assert_equal(tracker["undo_disconnects"], int(index == 0))
+        cold_replay = {}
+        if restored_tip is not None:
+            for tracker in ("vault", "auxiliary"):
+                reads = {key: end - replay_before[0][tracker][key] for key, end in replay_replaced[0][tracker].items()}
+                assert all(count == 0 for count in reads.values()), f"Restored fork reread {tracker} history: {reads}"
+                cold_replay[tracker] = reads
         self.connect_nodes(1, 0)
         self.sync_blocks()
         started = monotonic()
@@ -691,6 +771,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             "modern_pos_blocks": orphan_height - CORRIDOR_END,
             "disconnected_blocks_on_node0": 1,
             "old_tip": old_tip,
+            "old_tip_restored": restored_tip is not None,
             "replacement_block": replacement,
             "replacement_tip_height": winning_height,
             "consensus_replacement_ms": replacement_ms,
@@ -699,6 +780,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             "seat_heights_before": before,
             "seat_heights_after": after,
             "replay_through_replacement": replay,
+            **cold_replay,
         }
 
     @staticmethod
@@ -740,22 +822,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.log.info("Long-history fork measurements: %s", json.dumps(long, sort_keys=True))
         assert long["modern_pos_blocks"] - short["modern_pos_blocks"] >= count + 1
 
-        self.log.info("Exercise a new VaultV2 deposit, checkpoint and payout on the replacement branch")
-        txid = self.broadcast_deposit(n0, account, vault["vault_id"])
-        self.mine_pos_blocks(1, allow_overshoot=True)
-        deposit_height = self.transaction_height(n0, txid, long["height"] + 1)
-        assert_equal(n0.getblockhash(long["height"]), long["replacement_block"])
-        self.advance_finality_through(n0, deposit_height)
-        balance = checkpoint["liabilities"] + DEPOSIT_ATOMS
-        artifact = self.wait_for_checkpoint_proof(deposit_height, checkpoint["slot"] + 1, balance)
-        sequence = checkpoint["sequence"] + 1
-        proof = self.link_checkpoint(artifact, sequence, checkpoint["id"])
-        funded = self.publish_checkpoint_v2(n0, proof, artifact, sequence)
-        paid_checkpoint, paid = self.exercise_withdrawal(n0, account, {"txid": txid, "vout": 0}, funded, balance)
-        assert paid["id"] != withdrawal["id"]
-        for node in self.nodes:
-            assert_equal(node.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
-
+        paid_checkpoint, paid, deposit_height = self.exercise_replacement_branch(n0, vault, account, checkpoint, withdrawal, long)
         metrics = {
             "history_blocks_requested": count,
             "history_blocks_added": actual_growth,
@@ -770,6 +837,25 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         if self.options.history_metrics is not None:
             self.options.history_metrics.write_text(encoded + "\n")
         return paid_checkpoint, paid
+
+    def exercise_replacement_branch(self, n0, vault, account, checkpoint, withdrawal, fork):
+        self.log.info("Exercise a new VaultV2 deposit, checkpoint and payout on the replacement branch")
+        txid = self.broadcast_deposit(n0, account, vault["vault_id"])
+        self.mine_pos_blocks(1, allow_overshoot=True)
+        deposit_height = self.transaction_height(n0, txid, fork["height"] + 1)
+        assert_equal(n0.getblockhash(fork["height"]), fork["replacement_block"])
+        self.advance_finality_through(n0, deposit_height)
+        balance = checkpoint["liabilities"] + DEPOSIT_ATOMS
+        artifact = self.wait_for_checkpoint_proof(deposit_height, checkpoint["slot"] + 1, balance)
+        sequence = checkpoint["sequence"] + 1
+        proof = self.link_checkpoint(artifact, sequence, checkpoint["id"])
+        funded = self.publish_checkpoint_v2(n0, proof, artifact, sequence)
+        paid_checkpoint, paid = self.exercise_withdrawal(n0, account, {"txid": txid, "vout": 0}, funded, balance)
+        assert paid["id"] != withdrawal["id"]
+        for node in self.nodes:
+            assert_equal(node.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
+
+        return paid_checkpoint, paid, deposit_height
 
     def check_checkpoint_recovery(self, n0, first, second):
         self.log.info("Disconnect and reconnect B3's above-pin settlement block")
@@ -796,6 +882,248 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.restart_node(0, extra_args=[*args, "-reindex"])
         self.wait_until(lambda: n0.getfm2regtestwithdrawal(withdrawal["id"]) == withdrawal, timeout=60)
         assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
+
+    def save_cold_dataset(self, n0, vault, account, checkpoint, withdrawal):
+        destination = self.options.save_cold_dataset.resolve()
+        authority_arg, = [arg for arg in self.extra_args[0] if arg.startswith("-b3fm2checkpointauth=")]
+        status = n0.getfm2regtestchain(0, vault["base"]["hash"], NATIVE_DEPTH, 1)
+        assert status["pin"]["height"] >= withdrawal["paid"]["height"]
+        self.sync_blocks()
+        metadata = {
+            "version": 1,
+            "chain": "regtest",
+            "port_seed": self.options.port_seed,
+            "mock_time": self.mock_time,
+            "checkpoint_authority": authority_arg.split("=", 1)[1],
+            "tip": status["tip"],
+            "pin": status["pin"],
+            "vault": vault,
+            "account": account,
+            "checkpoint": checkpoint,
+            "withdrawal": withdrawal,
+        }
+        self.stop_nodes()
+        incomplete = destination.with_name(destination.name + ".incomplete")
+        incomplete.mkdir(mode=0o700)
+        omitted = shutil.ignore_patterns("debug.log", "*.out", ".cookie", ".lock", "*.pid")
+        for node in self.nodes:
+            shutil.copytree(node.chain_path, incomplete / f"node{node.index}" / "regtest", ignore=omitted)
+        shutil.copytree(self.work, incomplete / "flowmesh2", ignore=omitted)
+        (incomplete / "dataset.json").write_text(json.dumps(metadata, sort_keys=True) + "\n")
+        incomplete.rename(destination)
+        self.log.info("Saved closed B3 regtest and FlowMesh fixture at height %d to %s", status["tip"]["height"], destination)
+
+    def cold_copy_node(self, index, source, binaries):
+        datadir = initialize_datadir(self.options.tmpdir, index, self.chain)
+        shutil.copytree(source, datadir / self.chain)
+        return TestNode(
+            index, datadir, chain=self.chain, rpchost=None, timewait=self.rpc_timeout,
+            timeout_factor=self.options.timeout_factor, binaries=binaries, coverage_dir=self.options.coveragedir,
+            cwd=self.options.tmpdir, extra_conf=["bind=127.0.0.1"], uses_wallet=True,
+        )
+
+    def measure_cold_start(self, node, args, label, expected):
+        started = monotonic()
+        node.start(extra_args=args.copy())
+        node.wait_for_rpc_connection(poll_per_s=COLD_RPC_POLLS_PER_SECOND)
+        rpc_ready = monotonic()
+        assert_equal({"height": node.getblockcount(), "hash": node.getbestblockhash()}, expected["tip"])
+        finality = node.getfinalitystatus()
+        assert finality["active"] and finality["bootstrapped"], finality
+        assert node.getstakinginfo()["active"] > 0
+        chain = node.getfm2regtestchain(0, expected["vault"]["base"]["hash"], NATIVE_DEPTH, 1)
+        assert_equal((chain["tip"], chain["pin"]), (expected["tip"], expected["pin"]))
+        assert_equal(node.getfm2regtestcheckpoint(), expected["checkpoint"])
+        receipt = node.getfm2regtestwithdrawal(expected["withdrawal"]["id"])
+        assert_equal(receipt, expected["withdrawal"])
+        counters = self.replay_metrics(node)
+        assert_equal(counters["height"], expected["tip"]["height"])
+        sample = {
+            "rpc_ready_ms": round((rpc_ready - started) * 1000, 3),
+            "state_ready_ms": round((monotonic() - started) * 1000, 3),
+            "finality_state": {key: finality[key] for key in FINALITY_FIELDS},
+            "counters": counters,
+        }
+        self.log.info("%s native B3 startup: %s", label, json.dumps(sample, sort_keys=True))
+        return sample
+
+    @staticmethod
+    def check_restored_counters(counters, height):
+        assert_equal(counters["durable_undo"]["loads"], 1)
+        assert_equal(counters["durable_undo"]["restored_height"], height)
+        assert_equal(counters["durable_undo"]["rejected"], 0)
+        for tracker in ("finality", "stake"):
+            assert_equal((counters[tracker]["blocks_read"], counters[tracker]["rebuilds"]), (0, 0))
+        assert_equal(counters["vault"]["blocks_read"], 0)
+        assert_equal(counters["auxiliary"], {key: 0 for key in ("bridge", "fn_seats", "legacy_checkpoints", "legacy_vault")})
+
+    def check_cold_invalidation(self, n0, args, expected):
+        tip = expected["tip"]
+        assert tip["height"] > expected["pin"]["height"]
+        parent = {"height": tip["height"] - 1, "hash": n0.getblockhash(tip["height"] - 1)}
+        before = self.replay_metrics(n0)["durable_undo"]["writes"]
+        n0.invalidateblock(tip["hash"])
+        assert_equal({"height": n0.getblockcount(), "hash": n0.getbestblockhash()}, parent)
+
+        # Flush before using an RPC that may synchronize the VaultV2 index.
+        n0.gettxoutsetinfo()
+        writes = self.replay_metrics(n0)["durable_undo"]["writes"] - before
+        assert_equal(writes, 1)
+        self.stop_node(0)
+        restored = self.measure_cold_start(n0, args, "Disconnect-only restart", {**expected, "tip": parent})
+        self.check_restored_counters(restored["counters"], parent["height"])
+        return {"disconnected_tip": tip, "snapshots_written_after_disconnect": writes, **restored}
+
+    def check_advanced_cold_state(self, n0, ancestor_snapshot, index, fork_tip_height, fork_writes, checkpoint, withdrawal):
+        saved = self.saved
+        chain = n0.getfm2regtestchain(0, saved["vault"]["base"]["hash"], NATIVE_DEPTH, 1)
+        expected = {**saved, "tip": chain["tip"], "pin": chain["pin"], "checkpoint": checkpoint, "withdrawal": withdrawal}
+        finality = n0.getfinalitystatus()
+        finality_state = {key: finality[key] for key in FINALITY_FIELDS}
+        n0.gettxoutsetinfo()
+        writes = self.replay_metrics(n0)["durable_undo"]["writes"] - fork_writes
+        assert writes > 0, "No new durable undo file after the replacement branch payout"
+        args = [arg for arg in self.extra_args[0] if not arg.startswith("-mocktime=")]
+        args.append(f"-mocktime={self.mock_time}")
+        self.stop_node(0)
+        clone = self.cold_copy_node(index, n0.chain_path, self.get_binaries())
+        shutil.copyfile(ancestor_snapshot, clone.chain_path / DURABLE_UNDO_FILE)
+        latest = self.measure_cold_start(n0, args, "Post-payout restart", expected)
+        self.check_restored_counters(latest["counters"], expected["tip"]["height"])
+        assert_equal(latest["finality_state"], finality_state)
+        old_withdrawal = saved["withdrawal"]
+        assert_equal(n0.getfm2regtestwithdrawal(old_withdrawal["id"]), old_withdrawal)
+        assert_equal(self.replay_metrics(n0), latest["counters"])
+
+        try:
+            ancestor = self.measure_cold_start(clone, args, "Active ancestor catch-up", expected)
+            counters = ancestor["counters"]
+            assert_equal(ancestor["finality_state"], finality_state)
+            assert_equal(clone.getfm2regtestwithdrawal(old_withdrawal["id"]), old_withdrawal)
+            undo = counters["durable_undo"]
+            assert_equal((undo["loads"], undo["rejected"], undo["restored_height"]), (1, 0, fork_tip_height))
+            suffix = expected["tip"]["height"] - fork_tip_height
+            assert 0 < counters["finality"]["blocks_read"] <= suffix, ancestor
+            assert 0 < counters["vault"]["blocks_read"] <= suffix, ancestor
+            for tracker in ("finality", "stake"):
+                assert_equal(counters[tracker]["rebuilds"], 0)
+                assert counters[tracker]["blocks_read"] <= suffix, ancestor
+            assert_equal(counters["auxiliary"], {key: suffix for key in ("bridge", "fn_seats", "legacy_checkpoints", "legacy_vault")})
+        finally:
+            if clone.rpc_connected:
+                clone.stop_node()
+        measurements = {
+            "post_payout_restart": {"snapshots_written_since_first_fork": writes, **latest},
+            "active_ancestor_restart": {"active_suffix_blocks": suffix, **ancestor},
+        }
+        if self.options.cold_invalidate:
+            measurements["disconnect_only_restart"] = self.check_cold_invalidation(n0, args, expected)
+        return measurements
+
+    def run_cold_test(self):
+        n0 = self.nodes[0]
+        saved = self.saved
+        self.fingerprints = json.loads(self.pins.read_text())
+        self.asset_id = json.loads(self.genesis.read_text())["assets"]["B3"]
+        extra_index = self.num_nodes + NUM_SEATS  # Leave the FlowMesh ports free.
+        baseline = self.cold_copy_node(
+            extra_index, self.dataset / "node0" / self.chain,
+            self.get_binaries(self.options.cold_baseline_bindir.resolve()),
+        )
+        try:
+            predecessor = self.measure_cold_start(baseline, self.cold_args, "Predecessor", saved)
+            for tracker in ("finality", "stake"):
+                assert predecessor["counters"][tracker]["blocks_read"] > 0, predecessor
+        finally:
+            if baseline.rpc_connected:
+                baseline.stop_node()
+
+        args = self.extra_args[0]
+        seed = self.measure_cold_start(n0, args, "First upgrade", saved)
+        assert_equal(seed["counters"]["durable_undo"]["loads"], 0)
+        for tracker in ("finality", "stake"):
+            assert seed["counters"][tracker]["blocks_read"] > 0, seed
+        n0.gettxoutsetinfo()
+        self.stop_node(0)
+        assert (n0.chain_path / DURABLE_UNDO_FILE).is_file()
+
+        corrupt = None
+        if self.options.cold_corrupt:
+            corrupt_node = self.cold_copy_node(extra_index + 1, n0.chain_path, self.get_binaries())
+            with (corrupt_node.chain_path / DURABLE_UNDO_FILE).open("r+b") as file:
+                file.seek(-1, 2)
+                last = file.read(1)
+                file.seek(-1, 2)
+                file.write(bytes([last[0] ^ 1]))
+            try:
+                corrupt = self.measure_cold_start(corrupt_node, args, "Corrupt snapshot fallback", saved)
+                assert_equal(corrupt["counters"]["durable_undo"]["loads"], 0)
+                assert corrupt["counters"]["durable_undo"]["rejected"] > 0, corrupt
+                for tracker in ("finality", "stake", "vault"):
+                    assert corrupt["counters"][tracker]["blocks_read"] > 0, corrupt
+            finally:
+                if corrupt_node.rpc_connected:
+                    corrupt_node.stop_node()
+
+        clean = self.measure_cold_start(n0, args, "Clean restart", saved)
+        self.check_restored_counters(clean["counters"], saved["tip"]["height"])
+        n0.gettxoutsetinfo()
+        n0.kill_process()
+        crashed = self.measure_cold_start(n0, args, "Restart after process termination", saved)
+        self.check_restored_counters(crashed["counters"], saved["tip"]["height"])
+        for sample in (seed, clean, crashed, corrupt):
+            if sample is not None:
+                assert_equal(sample["finality_state"], predecessor["finality_state"])
+
+        for index in range(1, self.num_nodes):
+            self.start_node(index, extra_args=self.extra_args[index])
+            self.connect_nodes(index, index - 1)
+        self.sync_blocks()
+        vault, account, checkpoint, withdrawal = (saved[key] for key in ("vault", "account", "checkpoint", "withdrawal"))
+        try:
+            ready = {seat: self.start_seat(seat) for seat in range(NUM_SEATS)}
+            for seat, path in ready.items():
+                assert_equal(self.read_ready(seat, path)["restart"], True)
+            self.wait_for_height(3)
+            for seat in self.seats:
+                assert self.check_balance(self.account_state(seat, account), checkpoint["liabilities"])
+            fork = self.measure_heavier_branch(n0, "first restored", vault, account, checkpoint, withdrawal,
+                                               restored_tip=saved["tip"])
+            self.log.info("First restored fork measurements: %s", json.dumps(fork, sort_keys=True))
+            ancestor_snapshot = Path(self.options.tmpdir) / "ancestor-undo.dat"
+            n0.gettxoutsetinfo()
+            shutil.copyfile(n0.chain_path / DURABLE_UNDO_FILE, ancestor_snapshot)
+            fork_writes = self.replay_metrics(n0)["durable_undo"]["writes"]
+            new_checkpoint, new_withdrawal, deposit_height = self.exercise_replacement_branch(
+                n0, vault, account, checkpoint, withdrawal, fork,
+            )
+            for seat in list(self.seats):
+                assert_equal(self.stop_seat(seat), 0)
+        finally:
+            for seat in list(self.seats):
+                self.stop_seat(seat)
+        post_payout = self.check_advanced_cold_state(
+            n0, ancestor_snapshot, extra_index + 2, fork["replacement_tip_height"], fork_writes, new_checkpoint, new_withdrawal,
+        )
+        metrics = {
+            "saved_tip": saved["tip"],
+            "previous_finality_pin": saved["pin"],
+            "startup_rpc_poll_interval_ms": 1000 / COLD_RPC_POLLS_PER_SECOND,
+            "predecessor": predecessor,
+            "upgrade_replay": seed,
+            "clean_restart": clean,
+            "corrupt_recovery": corrupt,
+            "restart_after_process_termination": crashed,
+            "first_restored_fork": fork,
+            "post_fork_deposit_height": deposit_height,
+            "post_fork_checkpoint_height": new_checkpoint["height"],
+            "post_fork_payout_height": new_withdrawal["paid"]["height"],
+            **post_payout,
+        }
+        encoded = json.dumps(metrics, sort_keys=True)
+        self.log.info("Native B3 cold-start and custody measurements: %s", encoded)
+        if self.options.cold_metrics is not None:
+            self.options.cold_metrics.write_text(encoded + "\n")
 
 
 if __name__ == "__main__":

@@ -295,6 +295,7 @@ public:
          */
         bool flowmesh_test{false};
         std::optional<uint256> fm2_checkpoint_authority;
+        std::optional<uint256> fm2_durable_undo_config;
         int corridor_length{160};
         //! Corridor pacing (seconds); scaled from the ratified 60 so a
         //! functional test can mine the corridor in real time.

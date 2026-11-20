@@ -15,6 +15,7 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
+#include <streams.h>
 #include <uint256.h>
 
 #include <boost/test/unit_test.hpp>
@@ -219,6 +220,45 @@ BOOST_AUTO_TEST_CASE(a2_activation_requires_the_complete_a3_runway)
     BOOST_CHECK(!index.VerifyBlock(block, A2, Filled(0x12), params, delta,
                                    error));
     BOOST_CHECK_EQUAL(error, "FlowMesh FN-seat schedule is unavailable");
+}
+
+BOOST_AUTO_TEST_CASE(durable_empty_state_requires_empty_connected_history)
+{
+    auto params{Params()};
+    params.fm2_regtest_checkpoint_authority = Filled(0x43);
+    SyntheticChain chain{A2 + 1};
+    const auto& parent{chain.indexes[A2 - 1]};
+    const auto& creation{chain.indexes[A2]};
+    const auto& removal{chain.indexes[A2 + 1]};
+
+    DataStream seed;
+    seed << A2 << parent.nHeight << parent.GetBlockHash();
+    SpanReader seed_reader{seed};
+    node::FnSeatTracker tracker;
+    BOOST_REQUIRE(tracker.RestoreRegtestWarmState(seed_reader, parent, params));
+
+    const auto seat{SeatTx(params, {Key(17)})};
+    tracker.BlockConnected(Block({seat}), creation, params);
+    BOOST_REQUIRE_EQUAL(tracker.Index().Size(), 1U);
+    tracker.BlockConnected(Block({EndSeatTx(params, {seat->GetHash(), 0}, 3)}), removal, params);
+    BOOST_REQUIRE_EQUAL(tracker.Index().Size(), 0U);
+    BOOST_REQUIRE(tracker.Synced(removal.GetBlockHash()));
+    DataStream snapshot;
+    BOOST_CHECK(!tracker.EncodeRegtestWarmState(snapshot, removal, params));
+
+    seed << uint8_t{1};
+    SpanReader trailing{seed};
+    BOOST_CHECK(!tracker.RestoreRegtestWarmState(trailing, parent, params));
+    BOOST_CHECK(tracker.Synced(removal.GetBlockHash()));
+
+    tracker.BlockDisconnected(removal, params);
+    tracker.BlockDisconnected(creation, params);
+    BOOST_REQUIRE(tracker.EncodeRegtestWarmState(snapshot, parent, params));
+    SpanReader snapshot_reader{snapshot};
+    node::FnSeatTracker restored;
+    BOOST_REQUIRE(restored.RestoreRegtestWarmState(snapshot_reader, parent, params));
+    BOOST_CHECK(restored.Synced(parent.GetBlockHash()));
+    BOOST_CHECK_EQUAL(restored.BlocksRead(), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(duplicate_keys_and_atomic_rotations_follow_block_order)

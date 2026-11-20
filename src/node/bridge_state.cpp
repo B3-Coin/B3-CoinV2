@@ -25,6 +25,7 @@
 #include <modern/finality_certificate.h>
 #include <modern/finality_schedule.h>
 #include <modern/finality_v2.h>
+#include <node/b3_regtest_empty_index.h>
 #include <node/blockstorage.h>
 #include <node/finality_fresh_lineage.h>
 #include <node/finality_tracker.h>
@@ -3897,6 +3898,47 @@ void BridgeStateIndex::Clear()
     m_history.clear();
 }
 
+bool BridgeStateIndex::HasV1Effects() const
+{
+    return m_light_client || m_light_client_connection || m_light_client_floor ||
+           !m_anchors.empty() || !m_anchor_by_height.empty() || !m_nullifiers.empty() ||
+           !m_nullifier_connections.empty() || !m_epoch_minted.empty() || !m_withdrawals.empty() ||
+           !m_decentralized_withdrawals.empty() || !m_decentralized_withdrawal_sources.empty() ||
+           m_withdrawal_tree != modern::WithdrawalTreeState{};
+}
+
+bool BridgeStateTracker::EncodeRegtestWarmState(
+    DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const
+{
+    if (!params.fm2_regtest_checkpoint_authority || !params.busd_bridge ||
+        !Consensus::BridgeMintParamsReady(*params.busd_bridge) || params.BridgeV2RulesActive(tip.nHeight) ||
+        !Synced(tip.GetBlockHash()) || m_index.HasV1Effects()) return false;
+    EncodeRegtestEmptyIndex(out, tip, *params.busd_bridge->activation_height);
+    return true;
+}
+
+bool BridgeStateTracker::RestoreRegtestWarmState(
+    SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params)
+{
+    if (!params.fm2_regtest_checkpoint_authority || !params.busd_bridge ||
+        !Consensus::BridgeMintParamsReady(*params.busd_bridge) || params.BridgeV2RulesActive(tip.nHeight)) return false;
+    BridgeStateIndex restored;
+    std::string error;
+    if (!RestoreRegtestEmptyIndex(in, tip, *params.busd_bridge->activation_height, [&](const CBlockIndex& block) {
+            BridgeBlockDelta delta;
+            delta.height = block.nHeight;
+            delta.block_hash = block.GetBlockHash();
+            delta.previous_height = restored.ConnectedHeight();
+            delta.previous_block_hash = restored.ConnectedHash();
+            return restored.ConnectBlock(delta, error);
+        })) return false;
+    m_index = std::move(restored);
+    m_synced_tip = tip.GetBlockHash();
+    m_synced_height = tip.nHeight;
+    m_dirty = false;
+    return true;
+}
+
 bool BridgeStateTracker::ApplyBlock(const CBlock& block,
                                     const CBlockIndex& index,
                                     const Consensus::Params& params)
@@ -3954,6 +3996,7 @@ bool BridgeStateTracker::Sync(const CChain& chain,
     for (int height{start}; height <= target.nHeight; ++height) {
         const CBlockIndex* index{chain[height]};
         CBlock block;
+        ++m_blocks_read;
         if (index == nullptr || !blockman.ReadBlock(block, *index)) {
             LogWarning(
                 "BridgeStateTracker: cannot read bridge-active block at height %d; index unavailable",

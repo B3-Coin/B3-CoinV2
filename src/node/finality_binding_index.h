@@ -76,6 +76,8 @@ public:
     const std::map<modern::ValidatorKeyBytes, modern::BindingRecord>& All() const { return m_by_validator; }
 
 private:
+    friend class FinalityTracker;
+
     struct UndoEntry {
         modern::ValidatorKeyBytes validator_key{};
         std::optional<modern::BindingRecord> previous; // nullopt = the validator had no binding
@@ -158,12 +160,16 @@ public:
     const FinalityBindingIndex& Index() const { return m_index; }
 
 private:
+    friend class FinalityTracker;
+
     //! Verify+apply one block; false (and dirty) on failure.
     bool ApplyBlock(const CBlock& block, int height, const Consensus::Params& params);
 
     FinalityBindingIndex m_index;
     uint256 m_synced_tip{};
     int m_synced_height{-1};
+    //! A loaded snapshot has discarded exact transitions at/below this height.
+    int m_warm_undo_floor{-1};
     bool m_dirty{true};
 };
 

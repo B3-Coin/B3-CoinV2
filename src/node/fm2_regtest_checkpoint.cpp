@@ -12,6 +12,7 @@
 #include <node/blockstorage.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <streams.h>
 #include <util/chaintype.h>
 
 #include <algorithm>
@@ -61,6 +62,7 @@ bool Fm2RegtestCheckpointIndex::Sync(const CChain& chain, const BlockManager& bl
     for (++height; height <= target.nHeight; ++height) {
         CBlock block;
         const CBlockIndex& index{*chain[height]};
+        ++m_blocks_read;
         if (!blockman.ReadBlock(block, index)) {
             error = "checkpoint index requires unpruned VaultV2 history";
             return false;
@@ -159,6 +161,114 @@ bool Fm2RegtestCheckpointIndex::Append(const CBlock& block, const CBlockIndex& i
         m_withdrawals.at(id).paid = paid;
         m_paid_order.push_back(id);
     }
+    return true;
+}
+
+bool Fm2RegtestCheckpointIndex::EncodeRegtestWarmState(
+    DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const
+{
+    AssertLockHeld(cs_main);
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params)) return false;
+    const int first{*params.asset_activation_height};
+    const auto expected{tip.nHeight < first ? 0 : static_cast<size_t>(tip.nHeight - first) + 1};
+    if (m_marks.size() != expected || (!m_marks.empty() && m_marks.back().hash != tip.GetBlockHash())) return false;
+
+    out << *params.fm2_regtest_checkpoint_authority << first << tip.nHeight << tip.GetBlockHash();
+    // The immutable marks are also the exact rollback points for the deposit
+    // prefix. Record them backward so restore checks one ancestry walk.
+    for (auto mark{m_marks.rbegin()}; mark != m_marks.rend(); ++mark) out << mark->hash << mark->deposits;
+    WriteCompactSize(out, m_checkpoints.size());
+    size_t next_effect{0};
+    for (const auto& head : m_checkpoints) {
+        out << head.id << head.sequence << head.slot << head.anchor_height << head.height << head.blockhash << head.liabilities;
+        size_t end_effect{next_effect};
+        while (end_effect < m_effect_order.size() && m_withdrawals.at(m_effect_order[end_effect]).height == head.height) {
+            ++end_effect;
+        }
+        WriteCompactSize(out, end_effect - next_effect);
+        for (; next_effect < end_effect; ++next_effect) {
+            const uint256& id{m_effect_order[next_effect]};
+            const auto& receipt{m_withdrawals.at(id)};
+            out << flowmesh2::NativeWithdrawalEffect{id, receipt.amount, receipt.script} << uint8_t{receipt.paid.has_value()};
+            if (receipt.paid) out << receipt.paid->txid << receipt.paid->height << receipt.paid->blockhash;
+        }
+    }
+    return next_effect == m_effect_order.size();
+}
+
+bool Fm2RegtestCheckpointIndex::RestoreRegtestWarmState(
+    SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params)) return false;
+    Fm2RegtestCheckpointIndex restored;
+    try {
+        uint256 authority, hash;
+        int first, height;
+        in >> authority >> first >> height >> hash;
+        if (authority != *params.fm2_regtest_checkpoint_authority || first != *params.asset_activation_height ||
+            height != tip.nHeight || hash != tip.GetBlockHash()) return false;
+
+        CAmount next_deposits{MAX_MONEY};
+        for (const CBlockIndex* block{&tip}; block && block->nHeight >= first; block = block->pprev) {
+            Mark mark;
+            in >> mark.hash >> mark.deposits;
+            if (mark.hash != block->GetBlockHash() || !MoneyRange(mark.deposits) || mark.deposits > next_deposits) return false;
+            next_deposits = mark.deposits;
+            restored.m_marks.push_front(mark);
+        }
+        const auto expected{tip.nHeight < first ? 0 : static_cast<size_t>(tip.nHeight - first) + 1};
+        if (restored.m_marks.size() != expected) return false;
+
+        const uint64_t head_count{ReadCompactSize(in)};
+        if (head_count > restored.m_marks.size()) return false;
+        std::vector<std::pair<int, uint256>> ordered_payouts;
+        CAmount effects_total{0};
+        for (uint64_t sequence{1}; sequence <= head_count; ++sequence) {
+            Fm2RegtestCheckpointHead head;
+            in >> head.id >> head.sequence >> head.slot >> head.anchor_height >> head.height >> head.blockhash >> head.liabilities;
+            if (head.height < first || head.height > tip.nHeight || head.id.IsNull() || head.sequence != sequence ||
+                head.blockhash != restored.m_marks[head.height - first].hash || !MoneyRange(head.liabilities) ||
+                head.anchor_height == 0 || head.anchor_height >= static_cast<uint32_t>(head.height)) return false;
+            if (!restored.m_checkpoints.empty()) {
+                const auto& previous{restored.m_checkpoints.back()};
+                if (head.height <= previous.height || head.slot <= previous.slot || head.anchor_height < previous.anchor_height) return false;
+            }
+
+            const uint64_t effect_count{ReadCompactSize(in)};
+            if (effect_count > flowmesh2::MAX_NATIVE_WITHDRAWAL_EFFECTS - restored.m_effect_order.size()) return false;
+            for (uint64_t i{0}; i < effect_count; ++i) {
+                flowmesh2::NativeWithdrawalEffect effect;
+                uint8_t has_paid;
+                in >> effect >> has_paid;
+                if (has_paid > 1 || effect.amount > MAX_MONEY - effects_total) return false;
+                std::optional<Fm2RegtestPaidWithdrawal> paid;
+                if (has_paid) {
+                    paid.emplace();
+                    in >> paid->txid >> paid->height >> paid->blockhash;
+                    if (paid->txid.IsNull() || paid->height <= head.height || paid->height > tip.nHeight ||
+                        paid->blockhash != restored.m_marks[paid->height - first].hash) return false;
+                    ordered_payouts.emplace_back(paid->height, effect.id);
+                }
+                if (!restored.m_withdrawals.emplace(effect.id, Fm2RegtestWithdrawalReceipt{
+                        head.id, head.height, head.blockhash, head.anchor_height, effect.amount, std::move(effect.script), paid}).second) return false;
+                restored.m_effect_order.push_back(effect.id);
+                effects_total += effect.amount;
+            }
+            const CAmount backed{restored.DepositsThrough(static_cast<int>(head.anchor_height), params)};
+            if (effects_total > backed || head.liabilities != backed - effects_total) return false;
+            restored.m_checkpoints.push_back(head);
+        }
+        if (!in.empty()) return false;
+        // Append records each block's payments in withdrawal-ID order. That
+        // order lets Sync rewind paid flags before removing issuing effects.
+        std::sort(ordered_payouts.begin(), ordered_payouts.end());
+        for (const auto& [paid_height, id] : ordered_payouts) restored.m_paid_order.push_back(id);
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+    restored.m_blocks_read = m_blocks_read;
+    *this = std::move(restored);
     return true;
 }
 

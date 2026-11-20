@@ -23,6 +23,8 @@ class CBlock;
 class CBlockIndex;
 class CChain;
 class CTransaction;
+class DataStream;
+class SpanReader;
 struct CMpaRecord;
 namespace Consensus { struct Params; }
 namespace flowmesh2 { struct NativeWithdrawalEffect; }
@@ -60,7 +62,7 @@ enum class Fm2CheckpointResult { OK, INVALID, UNAVAILABLE };
 const CMpaRecord* FindFm2RegtestCheckpoint(const CTransaction& tx);
 
 //! Derived regtest state. Each connected block adds one prefix total; branch
-//! changes discard a suffix. The first use after restart rebuilds from blocks.
+//! changes discard a suffix. The restart state retains the same undo data.
 class Fm2RegtestCheckpointIndex
 {
 public:
@@ -68,6 +70,11 @@ public:
               const CBlockIndex& target, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool Append(const CBlock& block, const CBlockIndex& index, const Consensus::Params& params, std::string& error)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    uint64_t BlocksRead() const EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return m_blocks_read; }
     std::optional<Fm2RegtestCheckpointHead> Head() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::optional<Fm2RegtestWithdrawalReceipt> GetWithdrawal(const uint256& id) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::optional<Fm2RegtestWithdrawalReceipt> FindWithdrawal(const uint256& id) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -88,6 +95,7 @@ private:
     std::map<uint256, Fm2RegtestWithdrawalReceipt> m_withdrawals GUARDED_BY(cs_main);
     std::vector<uint256> m_effect_order GUARDED_BY(cs_main);
     std::vector<uint256> m_paid_order GUARDED_BY(cs_main);
+    uint64_t m_blocks_read GUARDED_BY(cs_main){0};
 };
 } // namespace node
 

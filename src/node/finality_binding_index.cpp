@@ -216,6 +216,7 @@ bool FinalityBindingTracker::Sync(const CChain& chain, const BlockManager& block
         start = m_synced_height + 1;
     } else {
         m_index.Clear();
+        m_warm_undo_floor = -1;
         m_dirty = true;
     }
     for (int height{start}; height <= target.nHeight; ++height) {
@@ -249,7 +250,7 @@ void FinalityBindingTracker::BlockConnected(const CBlock& block, const CBlockInd
 
 void FinalityBindingTracker::BlockDisconnected(const CBlockIndex& index)
 {
-    if (m_dirty || m_synced_tip != index.GetBlockHash() || index.pprev == nullptr) {
+    if (m_dirty || m_synced_tip != index.GetBlockHash() || index.pprev == nullptr || index.nHeight <= m_warm_undo_floor) {
         m_dirty = true;
         return;
     }

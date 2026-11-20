@@ -26,6 +26,8 @@
 
 class CBlockIndex;
 class CChain;
+class DataStream;
+class SpanReader;
 
 namespace node {
 
@@ -221,6 +223,13 @@ public:
     uint64_t BlocksRead() const { return m_blocks_read; }
     uint64_t UndoDisconnects() const { return m_undo_disconnects; }
     const StakeTracker& Stakes() const { return m_stakes; }
+    const FinalityBindingTracker& Bindings() const { return m_bindings; }
+
+    //! Cache a synced, default native regtest finality state, in a bounded frame
+    //! within the caller's atomically written and configuration-bound cache.
+    bool EncodeRegtestWarmState(DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const;
+    //! Verify and install the entire component or leave the tracker unchanged.
+    bool RestoreRegtestWarmState(SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params);
 
     /**
      * Consensus judgement of the certificate (if any) carried by `block`,

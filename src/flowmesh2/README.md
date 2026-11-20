@@ -356,5 +356,40 @@ reindex. The run and machine timings are archived under
 The warm stake and finality trackers retain per-block undo through the
 configured reorg horizon. The fixture reads their diagnostic counters
 over `getfm2regtestreplaymetrics`. This RPC observes running state without
-synchronizing either tracker. Cold startup, reindex, and rollback past the
-retained undo can still rebuild from block files.
+synchronizing the trackers.
+
+### Cold B3 startup with durable undo
+
+On the unpruned native VaultV2 regtest profile, enable `-b3fm2durableundo`
+alongside `-b3modernregtest`, `-b3flowmeshtest`, and the existing
+`-b3fm2checkpointauth` pin. B3 writes `blocks/fm2-derived-undo.dat` after a
+successful chainstate flush at a matching tip. The file preserves finality,
+stake, binding, and VaultV2 rollback state. It also preserves empty legacy
+seat, checkpoint, vault, and Bridge V1 histories when they are fully synced.
+
+B3 checks the checksum, regtest configuration, and active branch before
+using the file. It can catch up from a recent ancestor within the retained
+horizon. A missing, damaged, or incompatible file falls back to block replay.
+The file is local derived state with the same trust assumptions as the local
+chainstate database. Reindex still validates from disk. This option is limited
+to the VaultV2 test profile and does not cover the fresh finality lineage,
+H1/H2, or file-backed bridge overrides.
+
+Save the closed dataset from the long-history command with
+`--save-cold-dataset /tmp/fm2-cold-chain`. Then run the native functional test
+with `--cold-dataset /tmp/fm2-cold-chain --cold-baseline-bindir <old-bin>` and
+`--cold-metrics /tmp/fm2-cold.json`. The test starts from identical copies for
+the predecessor and upgraded daemon. It checks clean startup, startup after a
+process kill following a durable flush, a peer fork through the restored tip,
+and a fresh deposit, checkpoint, and payout. Add `--cold-corrupt` to verify
+fallback from a damaged file.
+
+The matched run reused copies of the saved tip at B3 height 4,305 after
+adding 4,096 signed PoS blocks. The predecessor reached verified state in
+860 ms. The upgraded daemon took 235 ms after a clean stop and 218 ms after
+a forced process termination. The measured trackers read no historical
+blocks in either restart or the 5.22 ms first fork. The replacement branch
+paid 25,000,000 atoms at height 4,326 and both receipts survived a later
+restart. A corrupted file triggered normal replay. An active ancestor file
+24 blocks behind caught up from the 24 newer blocks. See
+`B0/B0-B3D-01/20261120-cold-4096-final/` in the evidence folder.

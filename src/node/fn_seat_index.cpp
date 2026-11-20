@@ -4,6 +4,8 @@
 
 #include <node/fn_seat_index.h>
 
+#include <node/b3_regtest_empty_index.h>
+
 #include <chain.h>
 #include <consensus/era.h>
 #include <flowmesh/bls_certificate.h>
@@ -234,7 +236,8 @@ bool FnSeatIndex::ConnectBlock(const FnSeatBlockDelta& delta,
     m_by_outpoint = std::move(next_by_outpoint);
     m_owner_of_key = std::move(next_owner_of_key);
     m_readiness_transitions = std::move(next_readiness_transitions);
-    m_history.push_back(delta); // includes empty A2+ blocks
+    m_history.push_back(delta);
+    ++m_state_changing_blocks;
     return true;
 }
 
@@ -296,6 +299,7 @@ bool FnSeatIndex::DisconnectBlock(const int height, const uint256& block_hash,
     m_readiness_transitions = std::move(previous_readiness_transitions);
     m_snapshots.erase(block_hash);
     m_history.pop_back();
+    --m_state_changing_blocks;
     return true;
 }
 
@@ -439,6 +443,7 @@ void FnSeatIndex::Clear()
     m_by_outpoint.clear();
     m_owner_of_key.clear();
     m_history.clear();
+    m_state_changing_blocks = 0;
     m_readiness_transitions.clear();
     m_snapshots.clear();
 }
@@ -457,6 +462,34 @@ bool FnSeatTracker::ApplyBlock(const CBlock& block, const CBlockIndex& index,
         m_dirty = true;
         return false;
     }
+    return true;
+}
+
+bool FnSeatTracker::EncodeRegtestWarmState(
+    DataStream& out, const CBlockIndex& tip, const Consensus::Params& params) const
+{
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params) ||
+        !Synced(tip.GetBlockHash()) || m_index.HasStateChangingHistory()) return false;
+    EncodeRegtestEmptyIndex(out, tip, *params.asset_activation_height);
+    return true;
+}
+
+bool FnSeatTracker::RestoreRegtestWarmState(
+    SpanReader& in, const CBlockIndex& tip, const Consensus::Params& params)
+{
+    if (!params.fm2_regtest_checkpoint_authority || !Consensus::FlowMeshSeatBindingScheduleConfigured(params)) return false;
+    FnSeatIndex restored;
+    std::string error;
+    if (!RestoreRegtestEmptyIndex(in, tip, *params.asset_activation_height, [&](const CBlockIndex& block) {
+            FnSeatBlockDelta delta;
+            delta.height = block.nHeight;
+            delta.block_hash = block.GetBlockHash();
+            return restored.ConnectBlock(delta, error);
+        })) return false;
+    m_index = std::move(restored);
+    m_synced_tip = tip.GetBlockHash();
+    m_synced_height = tip.nHeight;
+    m_dirty = false;
     return true;
 }
 
@@ -490,6 +523,7 @@ bool FnSeatTracker::Sync(const CChain& chain, const BlockManager& blockman,
     for (int height{start}; height <= target.nHeight; ++height) {
         const CBlockIndex* index{chain[height]};
         CBlock block;
+        ++m_blocks_read;
         if (index == nullptr || !blockman.ReadBlock(block, *index)) {
             LogWarning("FnSeatTracker: cannot read A2+ block at height %d; index unavailable",
                        height);
