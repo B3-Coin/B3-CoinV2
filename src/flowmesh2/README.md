@@ -393,3 +393,28 @@ paid 25,000,000 atoms at height 4,326 and both receipts survived a later
 restart. A corrupted file triggered normal replay. An active ancestor file
 24 blocks behind caught up from the 24 newer blocks. See
 `B0/B0-B3D-01/20261120-cold-4096-final/` in the evidence folder.
+
+### Shadow replay after a B3 fork
+
+Add `--cold-fork-depth 200 --shadow-replay` to the saved-dataset command.
+The fixture builds an unfinalized suffix with a single PoS producer and
+leaves enough unaffected signers to finalize after the fork. It verifies
+that the measured node can replace the full 200 blocks allowed by modern
+regtest while the four FlowMesh seats are live.
+The fork checks exact undo counts and historical block reads, then runs a
+fresh VaultV2 deposit, checkpoint, and payout on the winning branch.
+
+The shadow node rebuilds its coin database from the winning chain's block
+files. The test compares the UTXO hash, finality and validator set, stake
+state, VaultV2 checkpoint and both withdrawal receipts. The rebuilt undo
+file must match the one saved by the live node byte for byte. The shadow
+then receives the original, checksummed undo file from the discarded branch
+and must recover the same state through replay.
+
+On the retained 4,096-block workload, the measured node switched branches
+in 7.0 ms at depth 4 and 67.2 ms at depth 200, with zero historical reads
+across the measured trackers. On the deeper replacement branch the new
+payout confirmed at B3 height 4,526 and both receipts survived restart at
+4,530. The live, rebuilt, and fallback undo files were identical in both
+runs. See `B0/B0-B3D-01/20261123-shadow-replay-4/` and
+`B0/B0-B3D-01/20261123-shadow-replay-200-qualified/` in the evidence folder.
