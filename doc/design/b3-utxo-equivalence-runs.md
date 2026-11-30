@@ -150,3 +150,56 @@ relayed unconfirmed legacy transaction (CalculateLockPointsAtTip assertion)
 fixed by commit `e2c2d36`; the 2016
 client's seed infrastructure and the b3nodes.net DNS seeds are dead, so
 peers must come from the explorer list or operator-supplied addnodes.
+
+## Rebirth qualification 2026-11-30
+
+Rebirth `f67edd72` rebuilt three legacy captures in isolated datadirs with
+wallets and peer networking disabled. The daemon's chainstate, independent
+trusted replay, and the archived original-client export produced identical
+canonical rows at each pinned height.
+
+| Height | Coin records | Commitment |
+|---|---:|---|
+| 95,350 | 86,374 | `20594665fbd77086add00595ada5c76d22b964130b7a3c2f66dd1f1c6ca321f7` |
+| 110,000 | 115,835 | `9cf042db50ddcf369dfc1980f0f911e7bc952400bf63bb9fb923ae049c3a11eb` |
+| 797,000 | 1,235,918 | `7402ee2abb7071da75ba574678d2565972a7eebca19e558c4376d85683de62ee` |
+
+The verifier identified the expected outpoint when a single output in the
+95,350 export was changed by one base unit. Evidence is in
+`B0/B0-B3D-01/20261130-production-history-{95350,110000,797000}/` and
+`B0/B0-B3D-01/20261130-production-history-negative/`.
+
+The official v1.0.0rev2 `bootstrap-810000.zip` contains joined XOR-obfuscated
+blockfiles with padding in its `bootstrap.dat` member. The archive passed
+its published SHA-256 check. Decoding at the original file boundaries gave
+13,000 consecutive blocks after the verified 797,000 checkpoint. The
+decoded suffix ends at the pinned `2413ba59…d865c6` seal and has SHA-256
+`d08595cf9043b2964b90c5904a1052e8c8494c773c1af47c331d6d1390a06535`.
+The checksummed v1.1.4 post-seal archive links from that seal through
+816,071. Evidence is in `B0/B0-B3D-01/20261130-official-production-archives/`.
+
+The production archive comparison used the exact published v1.1.4 source at
+`b8457dba57298bd377deb1fbb9e2bf091aeb47dc` as the reference for Rebirth
+`f67edd72`. Each build received the same archived blocks in a separate
+wallet-free, offline copy of the verified 797,000 state. The nodes matched
+the expected block hash at each of the following heights.
+
+| Height | Milestone | Coin records in matching snapshot |
+|---|---|---:|
+| 810,000 | Legacy seal | 1,241,032 |
+| 810,001 | FN Genesis | 1,244,627 |
+| 811,000 | Final corridor block | 1,239,464 |
+| 811,001 | First Modern PoS block | 1,239,466 |
+| 812,000 | A1 | 1,221,572 |
+| 813,000 | A2 | 1,221,381 |
+| 815,000 | A3 | 1,220,363 |
+| 816,071 | Published archive tip | 1,219,832 |
+
+All eight binary UTXO snapshots matched byte for byte. The observed finality,
+validator sets, asset state and bridge state also matched at those tips.
+Both nodes finalized through 816,041 by the archive tip. The final snapshot
+SHA-256 was `aca3a7415f56364e31cd0b381728c35fd533c7cee42c1fd4c9f4eabf3a459a17`.
+The comparison covers the published archive and wallet-free observations.
+Full internal tracker commitments and later history remain release gates.
+Evidence and replay commands are in
+`B0/B0-B3D-01/20261130-modern-production-qualified/`.

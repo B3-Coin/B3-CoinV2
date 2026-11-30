@@ -1942,8 +1942,9 @@ each, each with a failing test first and an evidence bundle.
 | 7 | Durable undo on VaultV2 regtest | A versioned, checksummed file saves connected finality, stake, binding, and VaultV2 state and their rollback data after a matched block index and coins flush. An exact active tip or retained active ancestor can restore before derived replay. Empty legacy histories can restore from block indexes. A failed file check leaves normal replay in place. | Opt-in unpruned VaultV2 regtest profile. The file replacement stays out of the finality pin write. Legacy histories with effects and experimental finality profiles retain their replay path. | `B0/B0-B3D-01/20261120-cold-4096-final/` and `B0/B0-B3D-01/20261120-cold-smoke-qualified/` |
 | 8 | Shadow replay parity on VaultV2 regtest | A restarted node replaces a peer branch at the configured horizon, then runs a new VaultV2 deposit, checkpoint and withdrawal. An independent chainstate rebuild and a replay after rejection of the discarded branch's undo file must agree with the live node on the UTXO hash, stake, finality, checkpoint and payout receipts. The undo files must be byte-identical. | The fixture reserves sufficient voting weight and headcount on the replacement branch. The first drill with two voters on the discarded branch stalled after both voters correctly fenced. The signer protections are part of the test. | `B0/B0-B3D-01/20261123-shadow-replay-4/` and `B0/B0-B3D-01/20261123-shadow-replay-200-qualified/` |
 | 9 | Regtest finality recovery after quorum loss | Two validators fence after a 32-block peer reorg. The replacement branch grows without finalizing. One exact operator approval moves an intact signer lock forward after the required depth, and the resulting included certificate lets the other signer recover through the normal protocol. A new VaultV2 payout survives restart and matches independent replay. | The fixture uses the existing wallet RPC and signer rules on synthetic regtest wallets. The approval preserves the original vote and requires the configured incident and anchor. | `B0/B0-B3D-01/20261130-quorum-loss-recovery-4096-qualified/` and `B0/B0-B3D-01/20261130-quorum-loss-short-qualified/` |
+| 10 | Offline production archive replay | Three legacy heights match original-client rows and independent replay. Rebirth and the published v1.1.4 reference replay the same official archive through B3 height 816,071, with byte-identical UTXO snapshots and matching observed finality, validator sets, asset and bridge state at eight checkpoints. | Isolated datadirs with wallets and peer networking disabled. The comparison is bounded by the published archive and available wallet-free state. | `B0/B0-B3D-01/20261130-modern-production-qualified/` and [equivalence run log](../../doc/design/b3-utxo-equivalence-runs.md) |
 
-### 18.1 Open after step 9
+### 18.1 Open after step 10
 
 - The synchronous b3d authority link (MB1-ADP-07): which validation hook calls
   `OnConnected`/`OnDisconnected` (ConnectTip/DisconnectTip) and which
@@ -1951,9 +1952,9 @@ each, each with a failing test first and an evidence bundle.
 - Production withdrawal caps, pause rules, mature rotating seats and
   Merkle-sum exit proofs remain open. The regtest feed stops on a pin or
   ancestry conflict.
-- Warm checkpoint checks use the indexed prefix. Production durable undo and
-  production-sized shadow replay qualification remain open. Reindex still
-  rebuilds from stored blocks.
+- Production durable undo and full shadow replay qualification remain open.
+  Extend the archive comparison to later history and compare commitments
+  over all internal tracker states required by the extended equality gate.
 - Qualify the coordinated production recovery procedure, including independent
   incident and anchor agreement, retained votes, and external bridge state.
   The two-voter regtest drill exercised a synthetic approval with intact
