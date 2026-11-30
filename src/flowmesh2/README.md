@@ -267,22 +267,13 @@ B3's persisted finality pin and at least 30 blocks behind the B3 tip.
 the deposit once. The native withdrawal flow below pays out of the keyless
 vault after a settlement checkpoint.
 
-With a wallet-enabled native B3 build and the FlowMesh binaries above,
-run the full deposit and restart exercise from the repository root.
-
-```sh
-cmake -S . -B build-fm2-native-stage3 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DBUILD_DAEMON=ON -DBUILD_CLI=ON -DBUILD_TESTS=ON -DENABLE_WALLET=ON \
-  -DBUILD_GUI=OFF -DENABLE_IPC=OFF
-cmake --build build-fm2-native-stage3 --target b3coind b3coin-cli --parallel 4
-python3 -B test/functional/feature_flowmesh2_native_regtest.py \
-  --configfile build-fm2-native-stage3/test/config.ini --fm2bindir build-rebirth/bin
-```
+The [VaultV2 demo guide](../../doc/flowmesh2-vaultv2-demo.md) builds the native
+B3 node and FlowMesh tools together and runs the full custody flow. Omit
+`--withdrawals` from the demo command to exercise only deposit and restart.
 
 ### Native settlement checkpoints
 
-Build with `-DBUILD_FLOWMESH2=ON -DBUILD_FLOWMESH2_FOUNDATION_TESTS=ON
--DENABLE_REGTEST_SETTLEMENT=ON` in addition to the native B3 flags above.
+Use the demo build with `-DENABLE_REGTEST_SETTLEMENT=ON`.
 Use the `checkpoint_auth` printed by native `fm2-keygen` as
 `-b3fm2checkpointauth=<hash>` on every node of a fresh unpruned modern
 FlowMesh regtest chain. The hash pins the B3 vault, FlowMesh domain and
@@ -306,7 +297,7 @@ be used with disposable regtest accounts. Production performance
 qualification is tracked separately.
 
 To test settlement with two native deposits, four B3 nodes and four FlowMesh
-seats, add `--settlement` to the functional command above.
+seats, use `--settlement` in place of `--withdrawals` in the demo command.
 
 ### Native VaultV2 withdrawals
 
@@ -328,10 +319,8 @@ the exact recipient output and returns unused vault value as locked change
 without creating another deposit. `getfm2regtestwithdrawal` reports the
 issuing checkpoint and connected payout, if any.
 
-Add `--withdrawals` to the native functional command to test the signed
-debit, checkpoint finality, wallet payout, one-time receipt, branch change,
-restart, and reindex. The same opt-in B3 build and test authority are used
-throughout.
+The demo runs with `--withdrawals` to test the signed debit, checkpoint finality,
+wallet payout, one-time receipt, branch change, restart, and reindex.
 
 ### Long-history B3 reorg exercise
 

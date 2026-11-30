@@ -1,6 +1,11 @@
 # B3 Hive
 
-## Experimental FlowMesh tester candidate
+## FlowMesh Rebirth local demo
+
+Run a full VaultV2 deposit, settlement checkpoint, and withdrawal using test
+coins generated on your computer. [Follow the VaultV2 demo guide](doc/flowmesh2-vaultv2-demo.md).
+
+## FlowMesh V1 tester candidate
 
 This branch builds **1.1.5-flowmesh-test.2**, not a production recovery release.
 The opt-in preliminary-agreement mode still has a reproduced withdrawal
