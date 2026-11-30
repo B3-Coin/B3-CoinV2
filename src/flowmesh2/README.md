@@ -418,3 +418,31 @@ payout confirmed at B3 height 4,526 and both receipts survived restart at
 4,530. The live, rebuilt, and fallback undo files were identical in both
 runs. See `B0/B0-B3D-01/20261123-shadow-replay-4/` and
 `B0/B0-B3D-01/20261123-shadow-replay-200-qualified/` in the evidence folder.
+
+### Finality recovery when validators lose quorum
+
+Add `--cold-fork-depth 32 --quorum-loss-recovery --shadow-replay` to the
+saved-dataset command. Two fixture validators record votes on the discarded
+branch. After the switch their journals keep those votes and fence both
+signers. The other two validators can continue producing blocks but cannot
+finalize the replacement branch by themselves.
+
+The test exercises the existing `setfinalityrecovery` wallet RPC for one
+validator. It checks the exact incident, requires an explicitly accepted
+anchor, and waits for the recovery depth before the signer can vote above
+that anchor. An included certificate from the restored quorum lets the
+second signer recover through the ordinary same-epoch, same-set rule. The
+test then repeats the VaultV2 deposit, checkpoint and payout, restarts, and
+compares the resulting state and undo file with a full replay.
+
+The explicit recovery approval relies on operator trust, and old signatures
+remain valid. Live recovery requires independent agreement on the incident
+and anchor. See the [finality recovery guide](../../doc/finality-recovery-rpc.md).
+
+In the retained 4,096-block fixture, the two fenced validators had both
+voted at B3 height 4,331 on the discarded branch. The operator approved
+anchor 4,336 for one signer. The restored quorum finalized checkpoint
+4,351, and the second signer cast a new vote at 4,356. The next payout
+confirmed at 4,381 and the live, rebuilt, and fallback undo files matched.
+See `B0/B0-B3D-01/20261130-quorum-loss-recovery-4096-qualified/` in the
+evidence folder.

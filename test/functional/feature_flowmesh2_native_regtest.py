@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
-from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, FlowMeshReleaseTest
+from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, MODERN_START, FlowMeshReleaseTest
 from test_framework.authproxy import AuthServiceProxy, JSONRPCException
 from test_framework.messages import CTransaction, CTxOut, tx_from_hex
 from test_framework.test_framework import SkipTest
@@ -35,6 +35,8 @@ FINALITY_FIELDS = ("epoch", "epoch_start", "finalized", "handover_certified", "l
 DURABLE_UNDO_FILE = Path("blocks") / "fm2-derived-undo.dat"
 COLD_RPC_POLLS_PER_SECOND = 100
 COLD_REORG_HORIZON = 200  # B3 modern regtest default.
+FINALITY_CHECKPOINT_INTERVAL = 5  # B3_ARGS
+FINALITY_CHECKPOINT_DEPTH = 3
 
 
 class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
@@ -75,6 +77,8 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
                             help="also check snapshot persistence after disconnecting one block without a replacement")
         parser.add_argument("--cold-fork-depth", type=int, default=1,
                             help="blocks to replace after restarting from durable undo (1 to 200)")
+        parser.add_argument("--quorum-loss-recovery", action="store_true",
+                            help="rehearse operator-approved and certificate-driven signer recovery after a quorum-losing fork")
 
     def skip_test_if_missing_module(self):
         super().skip_test_if_missing_module()
@@ -93,6 +97,8 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             raise AssertionError("--cold-fork-depth must be within the modern regtest reorg horizon (1 to 200)")
         if self.options.cold_fork_depth != 1 and self.options.cold_dataset is None:
             raise AssertionError("--cold-fork-depth requires --cold-dataset")
+        if self.options.quorum_loss_recovery and (self.options.cold_dataset is None or self.options.cold_fork_depth < 10):
+            raise AssertionError("--quorum-loss-recovery requires --cold-dataset and at least a ten-block fork")
         if self.options.save_cold_dataset is not None:
             if self.options.history_blocks is None:
                 raise AssertionError("--save-cold-dataset requires --history-blocks")
@@ -726,7 +732,10 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         assert_equal(majority[0].getbestblockhash(), fork_point)
 
         extended = restored_tip is not None and restored_tip["height"] > self.saved["tip"]["height"]
-        self.mine_pos_blocks(depth + 1, allow_overshoot=True, continuous=extended, nodes=majority)
+        producers = majority[-2:] if self.options.quorum_loss_recovery else majority
+        self.mine_pos_blocks(depth + 1, allow_overshoot=True, continuous=extended, nodes=producers)
+        if self.options.quorum_loss_recovery:
+            self.sync_blocks(nodes=majority)
         winning = majority[0]
         replacement = winning.getblockhash(orphan_height)
         winning_tip = winning.getbestblockhash()
@@ -974,18 +983,37 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
 
     def prepare_cold_fork(self, n0, saved):
         depth = self.options.cold_fork_depth
-        if depth <= saved["tip"]["height"] - saved["pin"]["height"]:
+        lose_quorum = self.options.quorum_loss_recovery
+        if not lose_quorum and depth <= saved["tip"]["height"] - saved["pin"]["height"]:
             return saved["tip"]
 
-        # Only the 30-weight wallet signs on the discarded suffix. Its
-        # journal can fence that signer after the fork. The other three
-        # keep 70 of 100 weight and meet both finality quorum requirements.
+        # The ordinary fork uses one voter on the discarded suffix, leaving
+        # quorum on the replacement. The recovery drill fences two voters.
         self.log.info("Extend the saved tip by %d unfinalized PoS blocks before restarting", depth)
-        self.mine_pos_blocks(depth, continuous=True, nodes=self.nodes[1:2])
+        producers = self.nodes[:2] if lose_quorum else self.nodes[1:2]
+        self.mine_pos_blocks(depth, continuous=True, nodes=producers)
         self.sync_blocks()
         chain = n0.getfm2regtestchain(0, saved["vault"]["base"]["hash"], NATIVE_DEPTH, 1)
         assert_equal(chain["tip"]["height"], saved["tip"]["height"] + depth)
         assert_equal(chain["pin"], saved["pin"])
+        if lose_quorum:
+            last_eligible = chain["tip"]["height"] - FINALITY_CHECKPOINT_DEPTH
+            checkpoint = last_eligible - (last_eligible - MODERN_START) % FINALITY_CHECKPOINT_INTERVAL
+            assert checkpoint > saved["tip"]["height"]
+            # Wait at a fixed clock for both real signer journals to record
+            # the same mature vote before either node sees the replacement.
+            self.start_pos(producers)
+            try:
+                self.wait_until(lambda: all(
+                    node.getfinalityrecoveryinfo()["signer"].get("last_vote", {}).get("height") == checkpoint
+                    for node in producers
+                ), timeout=30, check_interval=0.05)
+                assert_equal(n0.getblockcount(), chain["tip"]["height"])
+                self.discarded_finality_votes = [node.getfinalityrecoveryinfo()["signer"]["last_vote"] for node in producers]
+                assert_equal(*self.discarded_finality_votes)
+                assert_equal(self.discarded_finality_votes[0]["hash"], n0.getblockhash(checkpoint))
+            finally:
+                self.stop_pos()
         n0.gettxoutsetinfo()
         self.stop_node(0)
         args = [arg for arg in self.extra_args[0] if not arg.startswith("-mocktime=")]
@@ -996,6 +1024,139 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.connect_nodes(1, 0)
         self.sync_blocks()
         return chain["tip"]
+
+    def rehearse_cold_finality_recovery(self, n0, saved, fork):
+        n1 = self.nodes[1]
+        common_height = fork["height"] - 1
+        orphaned = []
+        minority_vote = None
+
+        def observe_lost_quorum():
+            nonlocal orphaned, minority_vote
+            orphaned = [node.getfinalityrecoveryinfo() for node in (n0, n1)]
+            minority_vote = next((checkpoint for checkpoint in n0.getfinalitystatus().get("verified_checkpoints", [])
+                                  if checkpoint["height"] >= fork["height"] and checkpoint["signer_count"] == 2), None)
+            return minority_vote is not None and all(
+                trial["signer"].get("blocked_on_orphan_vote", False) for trial in orphaned
+            )
+
+        self.log.info("Observe two fenced finality signers and a live chain without quorum")
+        self.start_pos()
+        try:
+            self.wait_until(observe_lost_quorum, timeout=20, check_interval=0.05)
+            assert_equal([trial["signer"]["last_vote"] for trial in orphaned], self.discarded_finality_votes)
+            for trial in orphaned:
+                signer = trial["signer"]
+                lock = signer["lock"]
+                assert signer["journal_open"] and signer["journal_present"] and not signer["permanent_error"], signer
+                assert_equal({key: lock[key] for key in ("height", "hash", "digest")}, signer["last_vote"])
+                assert_equal(lock["current_chain_hash"], n0.getblockhash(lock["height"]))
+                assert lock["hash"] != lock["current_chain_hash"], lock
+                assert not trial["operator_recovery"]["configured_for_wallet"], trial
+            assert_equal((minority_vote["signer_count"], minority_vote["quorum_count"],
+                          minority_vote["signed_weight"], minority_vote["quorum_weight"], minority_vote["quorum_reached"]),
+                         (2, 3, 30, 67, False))
+            before = n0.getblockcount()
+            self.mine_pos_blocks(3, allow_overshoot=True, continuous=True)
+            after = n0.getblockcount()
+            assert after >= before + 3
+            stall_pin = n0.getfinalitystatus()["pin"]
+            # Compatible votes already cast on the common prefix can still
+            # finalize it. The replacement suffix must stay above the pin.
+            assert saved["pin"]["height"] <= stall_pin["height"] <= common_height, stall_pin
+        finally:
+            self.stop_pos()
+
+        incident = orphaned[0]["signer"]["lock"]
+        anchor_height = incident["height"] + FINALITY_CHECKPOINT_INTERVAL
+        anchor_hash = n0.getblockhash(anchor_height)
+        assert all(node.getblockhash(anchor_height) == anchor_hash for node in self.nodes)
+        recovery_height = anchor_height + 20
+        assert n0.getblockcount() < recovery_height
+        domain = bytes.fromhex(n0.getfinalityset()["chain_domain"])
+        manifest = {
+            "version": 1,
+            "chain_domain": domain[::-1].hex(),  # The set RPC uses wire order.
+            "validator_key": orphaned[0]["validator_key"],
+            "incident_height": incident["height"],
+            "incident_block_hash": incident["hash"],
+            "incident_epoch": incident["epoch"],
+            "incident_signing_set_hash": incident["signing_set_hash"],
+            "incident_successor_set_hash": incident["successor_set_hash"],
+            "anchor_height": anchor_height,
+            "anchor_block_hash": anchor_hash,
+        }
+        assert_raises_rpc_error(-8, "anchor hash does not match", n0.setfinalityrecovery, manifest, incident["hash"])
+        wrong_incident = {**manifest, "incident_block_hash": incident["current_chain_hash"]}
+        assert_raises_rpc_error(-4, "does not exactly match", n0.setfinalityrecovery, wrong_incident, anchor_hash)
+        assert_equal(n0.setfinalityrecovery(manifest, anchor_hash), {
+            "configured": True, "recovered": False, "state": "configured_for_next_startstaking", "journal_unchanged": True,
+            "validator_key": manifest["validator_key"], "anchor_height": anchor_height, "anchor_block_hash": anchor_hash,
+        })
+
+        self.log.info("Verify the explicit regtest recovery remains pending at a shallow anchor")
+        pending_message = "operator-trusted recovery pending: the trusted anchor is not yet buried"
+        self.start_pos([n0])
+        try:
+            self.wait_until(lambda: pending_message in n0.getfinalityinfo()["signing"].get("last_error", ""),
+                            timeout=20, check_interval=0.05)
+            pending = n0.getfinalityrecoveryinfo()["signer"]
+            assert_equal(pending["last_vote"], orphaned[0]["signer"]["last_vote"])
+            assert_equal(pending["lock"], incident)
+        finally:
+            self.stop_pos()
+
+        self.mine_pos_blocks(recovery_height - n0.getblockcount(), allow_overshoot=True, continuous=True, nodes=self.nodes[2:])
+        self.sync_blocks()
+        recovery_pin = n0.getfinalitystatus()["pin"]
+        assert stall_pin["height"] <= recovery_pin["height"] <= common_height, recovery_pin
+        self.log.info("Apply the operator-approved anchor on one signer, then wait for a quorum certificate")
+        applied_message = (f"ancestry lock moved from orphaned checkpoint {incident['height']} {incident['hash']} "
+                           f"to the trusted anchor {anchor_height} {anchor_hash}; the recorded vote at {incident['height']} remains unchanged")
+        with n0.assert_debug_log([applied_message], timeout=20):
+            self.start_pos([n0])
+            try:
+                self.wait_until(lambda: n0.getfinalityrecoveryinfo()["signer"].get("last_vote", {}).get("height", -1) > anchor_height,
+                                timeout=20, check_interval=0.05)
+                recovered = n0.getfinalityrecoveryinfo()["signer"]
+                assert_equal(recovered["state"], "lock_matches_chain")
+                assert_equal(recovered["last_vote"]["hash"], n0.getblockhash(recovered["last_vote"]["height"]))
+            finally:
+                self.stop_pos()
+        assert_equal(n0.clearfinalityrecovery(), {"configured": False, "journal_unchanged": True, "startup_options_unchanged": True})
+        self.advance_finality_through(n0, anchor_height + 1)
+        finalized = n0.getfinalitystatus()["finalized"]
+        assert_equal(finalized["epoch"], incident["epoch"])
+        assert finalized["height"] > anchor_height, finalized
+
+        # A later signable checkpoint lets the unapproved signer demonstrate
+        # a new vote after accepting the normal on-chain certificate.
+        self.mine_pos_blocks(FINALITY_CHECKPOINT_INTERVAL, allow_overshoot=True, continuous=True)
+        self.start_pos()
+        try:
+            self.wait_until(lambda: n1.getfinalityrecoveryinfo()["signer"].get("last_vote", {}).get("height", -1) > finalized["height"],
+                            timeout=20, check_interval=0.05)
+            unapproved = n1.getfinalityrecoveryinfo()
+            resumed = unapproved["signer"]
+            assert not unapproved["operator_recovery"]["configured_for_wallet"], unapproved
+            assert_equal(resumed["state"], "lock_matches_chain")
+            assert_equal(resumed["last_vote"]["hash"], n1.getblockhash(resumed["last_vote"]["height"]))
+            certificate = resumed["observed_finalized"]
+            assert_equal((certificate["epoch"], certificate["signing_set_hash"]), (incident["epoch"], incident["signing_set_hash"]))
+            assert certificate["included_at_height"] > certificate["height"] >= finalized["height"], certificate
+        finally:
+            self.stop_pos()
+        return {
+            "orphaned_signers": [trial["signer"] for trial in orphaned],
+            "stalled_finality_pin": recovery_pin,
+            "stalled_tip_heights": [before, after],
+            "minority_vote": minority_vote,
+            "operator_approved_manifest": manifest,
+            "shallow_pending_last_vote": pending["last_vote"],
+            "operator_recovered_last_vote": recovered["last_vote"],
+            "first_finalized_after_recovery": finalized,
+            "unapproved_signer_after_certificate": resumed,
+        }
 
     def check_cold_invalidation(self, n0, args, expected):
         tip = expected["tip"]
@@ -1181,6 +1342,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             self.orphan_snapshot = Path(self.options.tmpdir) / "orphan-undo.dat"
             shutil.copyfile(n0.chain_path / DURABLE_UNDO_FILE, self.orphan_snapshot)
         vault, account, checkpoint, withdrawal = (saved[key] for key in ("vault", "account", "checkpoint", "withdrawal"))
+        recovery = {}
         try:
             ready = {seat: self.start_seat(seat) for seat in range(NUM_SEATS)}
             for seat, path in ready.items():
@@ -1195,6 +1357,8 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             n0.gettxoutsetinfo()
             shutil.copyfile(n0.chain_path / DURABLE_UNDO_FILE, ancestor_snapshot)
             fork_writes = self.replay_metrics(n0)["durable_undo"]["writes"]
+            if self.options.quorum_loss_recovery:
+                recovery["quorum_loss_recovery"] = self.rehearse_cold_finality_recovery(n0, saved, fork)
             new_checkpoint, new_withdrawal, deposit_height = self.exercise_replacement_branch(
                 n0, vault, account, checkpoint, withdrawal, fork,
             )
@@ -1219,6 +1383,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             "post_fork_deposit_height": deposit_height,
             "post_fork_checkpoint_height": new_checkpoint["height"],
             "post_fork_payout_height": new_withdrawal["paid"]["height"],
+            **recovery,
             **post_payout,
         }
         encoded = json.dumps(metrics, sort_keys=True)

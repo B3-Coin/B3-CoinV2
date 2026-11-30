@@ -1941,8 +1941,9 @@ each, each with a failing test first and an evidence bundle.
 | 6 | Warm reorg replay | Modern stake and finality undo one retained block at a time. A shallow disconnect reverses stake changes, restores the previous certificate and producer state, and leaves B3's separately persisted finality pin intact. Ordinary blocks carry their legacy V1 index height markers without cloning the unrelated seat, vault, or checkpoint state. The native qualification keeps the four FlowMesh seats live and pays from VaultV2 again on the replacement branch after 4,096 additional signed B3 blocks. | Bounded in-memory undo through the configured horizon. Cold rebuild and the experimental B-37 fresh-key tracker keep their replay path. | `B0/B0-B3D-01/20261120-native-peer-fork-4096/` and `B0/B0-B3D-01/20261120-native-peer-baseline-4096/` |
 | 7 | Durable undo on VaultV2 regtest | A versioned, checksummed file saves connected finality, stake, binding, and VaultV2 state and their rollback data after a matched block index and coins flush. An exact active tip or retained active ancestor can restore before derived replay. Empty legacy histories can restore from block indexes. A failed file check leaves normal replay in place. | Opt-in unpruned VaultV2 regtest profile. The file replacement stays out of the finality pin write. Legacy histories with effects and experimental finality profiles retain their replay path. | `B0/B0-B3D-01/20261120-cold-4096-final/` and `B0/B0-B3D-01/20261120-cold-smoke-qualified/` |
 | 8 | Shadow replay parity on VaultV2 regtest | A restarted node replaces a peer branch at the configured horizon, then runs a new VaultV2 deposit, checkpoint and withdrawal. An independent chainstate rebuild and a replay after rejection of the discarded branch's undo file must agree with the live node on the UTXO hash, stake, finality, checkpoint and payout receipts. The undo files must be byte-identical. | The fixture reserves sufficient voting weight and headcount on the replacement branch. The first drill with two voters on the discarded branch stalled after both voters correctly fenced. The signer protections are part of the test. | `B0/B0-B3D-01/20261123-shadow-replay-4/` and `B0/B0-B3D-01/20261123-shadow-replay-200-qualified/` |
+| 9 | Regtest finality recovery after quorum loss | Two validators fence after a 32-block peer reorg. The replacement branch grows without finalizing. One exact operator approval moves an intact signer lock forward after the required depth, and the resulting included certificate lets the other signer recover through the normal protocol. A new VaultV2 payout survives restart and matches independent replay. | The fixture uses the existing wallet RPC and signer rules on synthetic regtest wallets. The approval preserves the original vote and requires the configured incident and anchor. | `B0/B0-B3D-01/20261130-quorum-loss-recovery-4096-qualified/` and `B0/B0-B3D-01/20261130-quorum-loss-short-qualified/` |
 
-### 18.1 Open after step 8
+### 18.1 Open after step 9
 
 - The synchronous b3d authority link (MB1-ADP-07): which validation hook calls
   `OnConnected`/`OnDisconnected` (ConnectTip/DisconnectTip) and which
@@ -1953,9 +1954,10 @@ each, each with a failing test first and an evidence bundle.
 - Warm checkpoint checks use the indexed prefix. Production durable undo and
   production-sized shadow replay qualification remain open. Reindex still
   rebuilds from stored blocks.
-- Rehearse finality recovery when signer journals fence enough voting weight
-  or seats to leave the replacement branch below quorum. The two-voter
-  regtest drill recorded that stall after the chain had already switched.
+- Qualify the coordinated production recovery procedure, including independent
+  incident and anchor agreement, retained votes, and external bridge state.
+  The two-voter regtest drill exercised a synthetic approval with intact
+  lineage.
 - `ChainBlock::seats` goes, or becomes derived, when M7-SEAT-01 defines the
   `SeatChangeFact`; `verify::AnchorProof` is replaced by the core type in
   M7-ADP-02.
