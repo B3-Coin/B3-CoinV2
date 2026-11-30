@@ -16,6 +16,9 @@
 #include <crypto/hex_base.h>
 #include <dbwrapper.h>
 #include <flatfile.h>
+#ifdef B3_REGTEST_SETTLEMENT
+#include <flowmesh2/verify/regtest_checkpoint.h>
+#endif
 #include <hash.h>
 #include <kernel/blockmanager_opts.h>
 #include <kernel/chainparams.h>
@@ -23,6 +26,7 @@
 #include <kernel/notifications_interface.h>
 #include <kernel/types.h>
 #include <legacy/consensus.h>
+#include <modern/mpa.h>
 #include <modern/pos.h>
 #include <modern/pos_v1.h>
 #include <pow.h>
@@ -39,9 +43,11 @@
 #include <util/check.h>
 #include <util/expected.h>
 #include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <util/log.h>
 #include <util/obfuscation.h>
 #include <util/overflow.h>
+#include <util/readwritefile.h>
 #include <util/result.h>
 #include <util/signalinterrupt.h>
 #include <util/strencodings.h>
@@ -50,6 +56,7 @@
 #include <util/translation.h>
 #include <validation.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <compare>
 #include <cstddef>
@@ -459,6 +466,100 @@ bool BlockManager::RaiseFinalityAnchor(const int height, const uint256& hash)
     }
     m_finality_anchor = std::make_pair(height, hash);
     return true;
+}
+
+static constexpr auto FM2_CHECKPOINT_AUTHORITY_FILENAME{"fm2-checkpoint-authority"};
+
+bool BlockManager::RecordFm2CheckpointAuthority()
+{
+    AssertLockHeld(cs_main);
+    if (m_fm2_checkpoint_authority_recorded) return true;
+    const auto& authority{GetConsensus().fm2_regtest_checkpoint_authority};
+    if (!authority || authority->IsNull() || GetParams().GetChainType() != ChainType::REGTEST) return false;
+
+    const fs::path path{m_opts.blocks_dir / FM2_CHECKPOINT_AUTHORITY_FILENAME};
+    const fs::path tmp{path + ".new"};
+    try {
+        AutoFile file{fsbridge::fopen(tmp, "wb")};
+        if (file.IsNull()) throw std::runtime_error{"cannot open temporary record"};
+        const std::string encoded{authority->GetHex() + "\n"};
+        file.write(MakeByteSpan(encoded));
+        if (!file.Commit() || file.fclose() != 0 || !RenameOver(tmp, path)) {
+            throw std::runtime_error{"cannot commit authority record"};
+        }
+        DirectoryCommit(path.parent_path());
+    } catch (const std::exception& e) {
+        std::error_code ignored;
+        fs::remove(tmp, ignored);
+        LogError("Cannot persist the VaultV2 checkpoint authority: %s", e.what());
+        return false;
+    }
+    m_fm2_checkpoint_authority_recorded = true;
+    return true;
+}
+
+void BlockManager::CheckFm2CheckpointAuthority()
+{
+    AssertLockHeld(cs_main);
+    if (GetParams().GetChainType() != ChainType::REGTEST) return;
+    const auto& params{GetConsensus()};
+    const auto& configured{params.fm2_regtest_checkpoint_authority};
+    const fs::path path{m_opts.blocks_dir / FM2_CHECKPOINT_AUTHORITY_FILENAME};
+    constexpr size_t encoded_size{64 + 1};
+    const auto [read, encoded]{ReadBinaryFile(path, encoded_size + 1)};
+    if (read || fs::exists(path)) {
+        const auto stored{encoded.size() == encoded_size && encoded.back() == '\n'
+                              ? uint256::FromHex(std::string_view{encoded}.substr(0, 64)) : std::nullopt};
+        if (!stored || stored->IsNull()) throw std::runtime_error{"Invalid VaultV2 checkpoint authority record"};
+        if (stored != configured) throw std::runtime_error{"VaultV2 requires the recorded -b3fm2checkpointauth for this blocks directory"};
+        m_fm2_checkpoint_authority_recorded = true;
+        return;
+    }
+
+    // Legacy VaultV2 datadirs did not record the authority. Inspect only
+    // stored blocks that passed full validation. Open the old index without
+    // wiping it, even when the caller requested either kind of reindex.
+    DBParams index_params{m_opts.block_tree_db_params};
+    if (!params.legacy_b3coin || index_params.memory_only || !fs::exists(index_params.path / "CURRENT")) return;
+    index_params.wipe_data = false;
+    BlockTreeDB old_index{index_params};
+    std::unique_ptr<CDBIterator> cursor{old_index.NewIterator()};
+    cursor->Seek(std::pair{kernel::DB_BLOCK_INDEX, uint256{}});
+    bool settled{false};
+    for (; cursor->Valid(); cursor->Next()) {
+        if (m_interrupt) throw std::runtime_error{"Interrupted checking the VaultV2 checkpoint authority"};
+        uint8_t prefix{0};
+        if (!cursor->GetKey(prefix)) throw std::runtime_error{"Cannot read the block index to check the VaultV2 checkpoint authority"};
+        if (prefix != kernel::DB_BLOCK_INDEX) break;
+        std::pair<uint8_t, uint256> key;
+        CDiskBlockIndex disk;
+        if (!cursor->GetKey(key) || !cursor->GetValue(disk)) {
+            throw std::runtime_error{"Cannot read the block index to check the VaultV2 checkpoint authority"};
+        }
+        if (!Consensus::HasB3BlockCodecV2(disk.nVersion) || (disk.nStatus & BLOCK_VALID_MASK) < BLOCK_VALID_SCRIPTS ||
+            !(disk.nStatus & BLOCK_HAVE_DATA)) continue;
+        CBlock block;
+        if (!ReadBlock(block, disk.GetBlockPos(), key.second)) {
+            throw std::runtime_error{"Cannot read stored blocks to check the VaultV2 checkpoint authority"};
+        }
+        for (const auto& tx : block.vtx) {
+            const auto record{std::find_if(tx->mpa.begin(), tx->mpa.end(), modern::IsFm2RegtestCheckpoint)};
+            if (record == tx->mpa.end()) continue;
+#ifdef B3_REGTEST_SETTLEMENT
+            const auto proof{flowmesh2::verify::RegtestCheckpoint::Decode(record->payload)};
+            const auto vault{modern::Fm2RegtestVaultId(params)};
+            if (configured && proof.has_value() && vault &&
+                flowmesh2::verify::RegtestCheckpointAuthority(*vault, proof->header.domain, proof->header.seat_set_root) == *configured) {
+                settled = true;
+                continue;
+            }
+#endif
+            throw std::runtime_error{"VaultV2 settlement history requires its original -b3fm2checkpointauth"};
+        }
+    }
+    if (settled && !RecordFm2CheckpointAuthority()) {
+        throw std::runtime_error{"Cannot record the VaultV2 checkpoint authority for this blocks directory"};
+    }
 }
 
 CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block, CBlockIndex*& best_header)
@@ -1736,6 +1837,7 @@ BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)
       m_undo_file_seq{FlatFileSeq{m_opts.blocks_dir, "rev", UNDOFILE_CHUNK_SIZE}},
       m_interrupt{interrupt}
 {
+    WITH_LOCK(cs_main, CheckFm2CheckpointAuthority());
     m_block_tree_db = std::make_unique<BlockTreeDB>(m_opts.block_tree_db_params);
 
     // The persisted finality pin outlives both databases (it lives beside the

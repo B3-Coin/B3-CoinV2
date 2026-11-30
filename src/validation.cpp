@@ -5390,6 +5390,19 @@ bool Chainstate::ConnectTip(
         CCoinsViewCache& view{*m_coins_views->m_connect_block_view};
         const auto reset_guard{view.CreateResetGuard()};
         bool rv = ConnectBlock(*block_to_connect, state, pindexNew, view);
+#ifdef B3_REGTEST_SETTLEMENT
+        if (const auto& consensus{m_chainman.GetConsensus()};
+            rv && consensus.fm2_regtest_checkpoint_authority && Consensus::FlowMeshVaultPreparationRulesActive(pindexNew->nHeight, consensus)) {
+            auto& checkpoints{Fm2RegtestCheckpoints()};
+            std::string error;
+            if (!checkpoints.Sync(m_chain, m_blockman, consensus, *Assert(pindexNew->pprev), error) ||
+                !checkpoints.Append(*block_to_connect, *pindexNew, consensus, error)) {
+                rv = state.Error(error);
+            } else if (checkpoints.Head() && !m_blockman.RecordFm2CheckpointAuthority()) {
+                rv = state.Error("Cannot persist the VaultV2 checkpoint authority");
+            }
+        }
+#endif
         if (m_chainman.m_options.signals) {
             m_chainman.m_options.signals->BlockChecked(block_to_connect, state);
         }
@@ -5406,17 +5419,6 @@ bool Chainstate::ConnectTip(
                  Ticks<MillisecondsDouble>(time_3 - time_2),
                  Ticks<SecondsDouble>(m_chainman.time_connect_total),
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
-#ifdef B3_REGTEST_SETTLEMENT
-        if (const auto& consensus{m_chainman.GetConsensus()};
-            consensus.fm2_regtest_checkpoint_authority && Consensus::FlowMeshVaultPreparationRulesActive(pindexNew->nHeight, consensus)) {
-            auto& checkpoints{Fm2RegtestCheckpoints()};
-            std::string error;
-            if (!checkpoints.Sync(m_chain, m_blockman, consensus, *Assert(pindexNew->pprev), error) ||
-                !checkpoints.Append(*block_to_connect, *pindexNew, consensus, error)) {
-                return state.Error(error);
-            }
-        }
-#endif
         view.Flush(/*reallocate_cache=*/false); // No need to reallocate since it only has capacity for 1 block
     }
     // Keep the modern-PoS stake registry in step with the connected block

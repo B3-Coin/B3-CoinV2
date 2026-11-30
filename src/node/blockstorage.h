@@ -317,6 +317,9 @@ private:
     const FlatFileSeq m_block_file_seq;
     const FlatFileSeq m_undo_file_seq;
 
+    bool m_fm2_checkpoint_authority_recorded GUARDED_BY(cs_main){false};
+    void CheckFm2CheckpointAuthority() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
 protected:
     std::vector<CBlockFileInfo> m_blockfile_info;
 
@@ -435,6 +438,9 @@ public:
     bool RaiseFinalityAnchor(int height, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     //! `<blocksdir>/finality_pin.dat` (survives -reindex and -reindex-chainstate).
     fs::path FinalityPinPath() const;
+
+    //! Pin the configured VaultV2 authority before committing the first checkpoint.
+    bool RecordFm2CheckpointAuthority() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Get block file info entry for one block file */
     CBlockFileInfo* GetBlockFileInfo(size_t n);

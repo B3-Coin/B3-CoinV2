@@ -18,7 +18,7 @@ from feature_flowmesh_release import A2, A3, B3_ARGS, CORRIDOR_END, MODERN_START
 from test_framework.authproxy import AuthServiceProxy, JSONRPCException
 from test_framework.messages import CTransaction, CTxOut, tx_from_hex
 from test_framework.test_framework import SkipTest
-from test_framework.test_node import TestNode
+from test_framework.test_node import ErrorMatch, TestNode
 from test_framework.util import PortSeed, assert_equal, assert_raises_rpc_error, initialize_datadir, p2p_port, rpc_port
 
 
@@ -33,6 +33,7 @@ CHECKPOINT_LINK_BYTES = 8 + 32  # sequence and previous checkpoint hash
 SLOT_HEADER_BYTES = 366
 FINALITY_FIELDS = ("epoch", "epoch_start", "finalized", "handover_certified", "lineage_broken", "validator_set")
 DURABLE_UNDO_FILE = Path("blocks") / "fm2-derived-undo.dat"
+CHECKPOINT_AUTHORITY_FILE = Path("blocks") / "fm2-checkpoint-authority"
 COLD_RPC_POLLS_PER_SECOND = 100
 COLD_REORG_HORIZON = 200  # B3 modern regtest default.
 FINALITY_CHECKPOINT_INTERVAL = 5  # B3_ARGS
@@ -288,6 +289,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             args.append(f"-b3fm2checkpointauth={pins[0]}")
         self.stop_nodes()
         self.start_nodes(extra_args=self.extra_args)
+        assert all(not (node.chain_path / CHECKPOINT_AUTHORITY_FILE).exists() for node in self.nodes)
         for i in range(self.num_nodes - 1):
             self.connect_nodes(i + 1, i)
         self.sync_all()
@@ -922,12 +924,50 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         if self.options.history_blocks is not None:
             # The validated history may have advanced well beyond wall time.
             args = [*args, f"-mocktime={self.mock_time}"]
-        self.restart_node(0, extra_args=args)
+            self.restart_node(0, extra_args=args)
+        else:
+            self.check_checkpoint_authority_restart(n0, args)
         assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
         assert_equal(n0.getfm2regtestwithdrawal(withdrawal["id"]), withdrawal)
+        if self.options.history_blocks is None:
+            self.restart_node(0, extra_args=[*args, "-reindex-chainstate"])
+            self.wait_until(lambda: n0.getfm2regtestwithdrawal(withdrawal["id"]) == withdrawal, timeout=60)
+            assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
         self.restart_node(0, extra_args=[*args, "-reindex"])
         self.wait_until(lambda: n0.getfm2regtestwithdrawal(withdrawal["id"]) == withdrawal, timeout=60)
         assert_equal(n0.getfm2regtestcheckpoint(), checkpoint)
+
+    def check_checkpoint_authority_restart(self, node, args):
+        auth_flag = "-b3fm2checkpointauth="
+        auth, = [arg.removeprefix(auth_flag) for arg in args if arg.startswith(auth_flag)]
+        base_args = [arg for arg in args if not arg.startswith(auth_flag)]
+        wrong = bytes(x ^ 1 for x in bytes.fromhex(auth)).hex()
+        record = node.chain_path / CHECKPOINT_AUTHORITY_FILE
+        self.stop_node(0)
+        assert_equal(record.read_text(), auth + "\n")
+
+        def refuse_invalid_authorities(expected_msg):
+            self.log.info("Refuse missing and changed checkpoint authorities before any database wipe")
+            for reindex in ([], ["-reindex"], ["-reindex-chainstate"]):
+                for config in (base_args, [*base_args, auth_flag + wrong]):
+                    with node.assert_debug_log([], unexpected_msgs=["Wiping LevelDB"]):
+                        node.assert_start_raises_init_error([*config, *reindex], expected_msg, ErrorMatch.PARTIAL_REGEX)
+
+        refuse_invalid_authorities("requires the recorded -b3fm2checkpointauth")
+        record.write_text("invalid\n")
+        with node.assert_debug_log([], unexpected_msgs=["Wiping LevelDB"]):
+            node.assert_start_raises_init_error(
+                [*args, "-reindex"], "Invalid VaultV2 checkpoint authority record", ErrorMatch.PARTIAL_REGEX,
+            )
+
+        # Model a pre-upgrade datadir. Refusals must not create an authority record.
+        record.unlink()
+        refuse_invalid_authorities("requires its original -b3fm2checkpointauth")
+        assert not record.exists()
+
+        self.log.info("Recover the authority record from the validated pre-upgrade history")
+        self.start_node(0, extra_args=args)
+        assert_equal(record.read_text(), auth + "\n")
 
     def save_cold_dataset(self, n0, vault, account, checkpoint, withdrawal):
         destination = self.options.save_cold_dataset.resolve()

@@ -277,7 +277,11 @@ Use the demo build with `-DENABLE_REGTEST_SETTLEMENT=ON`.
 Use the `checkpoint_auth` printed by native `fm2-keygen` as
 `-b3fm2checkpointauth=<hash>` on every node of a fresh unpruned modern
 FlowMesh regtest chain. The hash pins the B3 vault, FlowMesh domain and
-genesis seats. Add `--b3-checkpoint-out <path>` to one `fm2d` to write the
+genesis seats. B3 records the authority in `blocks/fm2-checkpoint-authority`
+when the first checkpoint connects. Keep this record with the block files.
+Restart and both reindex modes require the recorded authority. B3 checks
+validated history in older datadirs before migrating them to the record.
+Add `--b3-checkpoint-out <path>` to one `fm2d` to write the
 latest eligible witness from a durably applied slot.
 
 At B3's A3 activation or later, a relay can pass the witness's `proof` hex
