@@ -324,9 +324,9 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         try:
             deposit_height, vault_input = self.exercise_deposit(n0, vault, account)
             if self.options.settlement:
-                checkpoints = self.exercise_settlement(n0, deposit_height, account, vault["vault_id"])
+                checkpoints, second_deposit = self.exercise_settlement(n0, deposit_height, account, vault["vault_id"])
             if self.options.withdrawals:
-                withdrawal = self.exercise_withdrawal(n0, account, vault_input, checkpoints[-1])
+                withdrawal = self.exercise_withdrawal(n0, account, vault_input, checkpoints[-1], alternate_vault=second_deposit)
             if self.options.history_blocks is not None:
                 withdrawal = self.exercise_history(n0, vault, account, *withdrawal)
             for seat in list(self.seats):
@@ -515,7 +515,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         self.assert_checkpoint_rejected(n0, wrong_parent, "sequence", "parent")
         next_proof = self.link_checkpoint(next_artifact, 2, first["id"])
         second = self.publish_checkpoint_v2(n0, next_proof, next_artifact, 2)
-        return first, second
+        return (first, second), {"txid": txid, "vout": 0}
 
     def advance_finality_through(self, node, height):
         genesis = node.getblockhash(0)
@@ -531,7 +531,7 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         return next(coin for coin in node.listunspent()
                     if coin["spendable"] and coin["safe"] and coin["amount"] >= Decimal(5))
 
-    def exercise_withdrawal(self, n0, account, vault_input, previous, balance=2 * DEPOSIT_ATOMS):
+    def exercise_withdrawal(self, n0, account, vault_input, previous, balance=2 * DEPOSIT_ATOMS, *, alternate_vault=None):
         recipient = self.nodes[1]
         address = recipient.getnewaddress()
         destination = recipient.getaddressinfo(address)["scriptPubKey"]
@@ -564,6 +564,15 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         for node in self.nodes:
             assert_equal(node.getfm2regtestwithdrawal(action_id), expected)
 
+        if alternate_vault is not None:
+            self.log.info("Refuse a payout whose fee coin has not matured")
+            coinbase = n0.getblock(checkpoint["blockhash"], 2)["tx"][0]
+            assert coinbase["vout"][0]["value"] > 0
+            assert_raises_rpc_error(
+                -8, "bad-txns-premature-spend-of-coinbase", n0.createfm2regtestwithdrawal,
+                action_id, [vault_input], coinbase["txid"], 0, 1,
+            )
+
         sponsor = self.sponsor_coin(n0)
         raw = n0.createfm2regtestwithdrawal(action_id, [vault_input], sponsor["txid"], sponsor["vout"], PAYOUT_FEE_ATOMS)
         signed = n0.signrawtransactionwithwallet(raw)["hex"]
@@ -594,6 +603,18 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         accepted, = n0.testmempoolaccept([signed])
         assert accepted["allowed"], accepted
         txid = n0.sendrawtransaction(signed)
+        alternate_txid = None
+        if alternate_vault is not None:
+            self.log.info("Relay a second valid payout for the same withdrawal using separate inputs")
+            alternate_sponsor = self.sponsor_coin(n0)
+            assert (alternate_sponsor["txid"], alternate_sponsor["vout"]) != (sponsor["txid"], sponsor["vout"])
+            # A lower fee for the same-sized transaction makes the original
+            # payout win while both transactions are valid in the pool.
+            alternate = n0.createfm2regtestwithdrawal(
+                action_id, [alternate_vault], alternate_sponsor["txid"], alternate_sponsor["vout"], PAYOUT_FEE_ATOMS // 2,
+            )
+            alternate_txid = n0.sendrawtransaction(n0.signrawtransactionwithwallet(alternate)["hex"])
+            assert {txid, alternate_txid} <= set(n0.getrawmempool())
         self.synchronize_mempools()
         start = n0.getblockcount() + 1
         self.mine_pos_blocks(1, allow_overshoot=True)
@@ -604,6 +625,8 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
         paid_record = {**expected, "paid": paid}
         for node in self.nodes:
             assert_equal(node.getfm2regtestwithdrawal(action_id), paid_record)
+            if alternate_txid is not None:
+                assert alternate_txid not in node.getrawmempool()
         assert_equal(n0.gettxout(vault_input["txid"], vault_input["vout"], False), None)
         assert_equal(n0.gettxout(txid, change["n"], False)["value"], change["value"])
         assert_equal(recipient.getreceivedbyaddress(address, 1), value)

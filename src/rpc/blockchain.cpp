@@ -18,6 +18,8 @@
 #include <common/args.h>
 #include <consensus/amount.h>
 #include <consensus/params.h>
+#include <consensus/tx_check.h>
+#include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <legacy/codec.h>
@@ -8096,7 +8098,15 @@ static RPCHelpMan createfm2regtestwithdrawal()
             std::vector<unsigned char> proof(receipt->checkpoint.begin(), receipt->checkpoint.end());
             proof.insert(proof.end(), id.begin(), id.end());
             tx.mpa.push_back({modern::MPA_TYPE_FLOWMESH_VAULT_PROOF, modern::FM2_REGTEST_PAYOUT_VERSION, std::move(proof)});
-            return EncodeHexTx(CTransaction{tx});
+            const CTransaction payout{std::move(tx)};
+            TxValidationState state;
+            CAmount confirmed_fee{0};
+            if (!CheckTransaction(payout, state) ||
+                !Consensus::CheckTxInputs(payout, state, coins, height, confirmed_fee, Consensus::LegacyFinalHeight(params))) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, state.ToString());
+            }
+            if (confirmed_fee != fee) throw JSONRPCError(RPC_INTERNAL_ERROR, "Constructed payout does not match the requested fee");
+            return EncodeHexTx(payout);
         },
     };
 }

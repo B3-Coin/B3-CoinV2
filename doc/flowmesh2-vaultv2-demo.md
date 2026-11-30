@@ -52,9 +52,11 @@ python3 -B test/functional/feature_flowmesh2_native_regtest.py \
 
 The log shows the deposit waiting for B3 finality and all four B3 nodes accepting
 the settlement checkpoints. It should confirm exactly one payout of 25,000,000
-atoms (0.025 test B3) to a fresh wallet address. The test checks the payout after
-a restart and a chain reindex. `Tests successful` marks a completed run and the
-test removes its temporary wallets and chain data.
+atoms (0.025 test B3) to a fresh wallet address. The test rejects an immature
+fee input and checks that a second relay with separate inputs is dropped once
+the first payout confirms. It verifies the payout again after a restart and a
+chain reindex. `Tests successful` marks a completed run and the test removes
+its temporary wallets and chain data.
 
 To report your run, share your operating system, the commit printed above, and
 the final test output. If the run fails, the output gives the path to
