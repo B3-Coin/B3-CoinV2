@@ -8,6 +8,7 @@
 #include <flowmesh2/core/params.h>
 #include <flowmesh2/netio/api_json.h>
 #include <flowmesh2/netio/genesis_doc.h>
+#include <flowmesh2/netio/local_files.h>
 #include <flowmesh2/netio/mesh_handshake.h>
 #include <flowmesh2/verify/regtest_checkpoint.h>
 #include <key.h>
@@ -16,9 +17,9 @@
 #include <util/fs.h>
 #include <util/translation.h>
 
-#include <fcntl.h>
+#ifndef WIN32
 #include <sys/stat.h>
-#include <unistd.h>
+#endif
 
 #include <charconv>
 #include <iostream>
@@ -69,25 +70,6 @@ uint256 Label(const std::string& label)
     uint256 out;
     CSHA256{}.Write(reinterpret_cast<const unsigned char*>(label.data()), label.size()).Finalize(out.data());
     return out;
-}
-
-bool WriteSecret(const fs::path& path, const std::string& text)
-{
-    const int fd{::open(fs::PathToString(path).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)}; // never over an existing key
-    if (fd < 0) return false;
-    const std::string line{text + "\n"};
-    const bool ok{::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size())};
-    ::close(fd);
-    return ok;
-}
-
-bool WritePublic(const fs::path& path, const std::string& text)
-{
-    const int fd{::open(fs::PathToString(path).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644)}; // never over an existing document
-    if (fd < 0) return false;
-    const bool ok{::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size())};
-    ::close(fd);
-    return ok;
 }
 
 } // namespace
@@ -225,16 +207,18 @@ int main(int argc, char** argv)
             return 1;
         }
     }
-    if (!WritePublic(out / fs::u8path("genesis.json"), doc.Json())) {
+    if (!netio::WriteNewLocalFile(out / fs::u8path("genesis.json"), doc.Json(), netio::LocalFileAccess::PUBLIC)) {
         std::cerr << "fm2-keygen: could not write genesis.json (it exists already? this tool never overwrites)\n";
         return 1;
     }
     for (uint64_t i{0}; i < seats; ++i) {
         const fs::path seat_dir{out / fs::u8path("seat" + std::to_string(i))};
         fs::create_directories(seat_dir, ec);
-        ::chmod(fs::PathToString(seat_dir).c_str(), 0700);
-        if (!WriteSecret(seat_dir / fs::u8path("seat.key"), secrets[i].ikm_hex) ||
-            !WriteSecret(seat_dir / fs::u8path("transport.key"), secrets[i].transport_hex)) {
+#ifndef WIN32
+        ::chmod(seat_dir.c_str(), 0700);
+#endif
+        if (ec || !netio::WriteNewLocalFile(seat_dir / fs::u8path("seat.key"), secrets[i].ikm_hex + "\n", netio::LocalFileAccess::PRIVATE) ||
+            !netio::WriteNewLocalFile(seat_dir / fs::u8path("transport.key"), secrets[i].transport_hex + "\n", netio::LocalFileAccess::PRIVATE)) {
             std::cerr << "fm2-keygen: could not write the keys of seat " << i << "\n";
             return 1;
         }

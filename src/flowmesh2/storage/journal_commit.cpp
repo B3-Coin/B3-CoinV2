@@ -17,6 +17,7 @@ namespace flowmesh2::storage {
 Result<void> JournalCommit(int fd)
 {
 #if defined(WIN32)
+    if (fd < 0) return Error{ErrorCode::STORAGE_FATAL, COMMIT_FLUSHFILEBUFFERS};
     const HANDLE handle{reinterpret_cast<HANDLE>(_get_osfhandle(fd))};
     if (handle == INVALID_HANDLE_VALUE || FlushFileBuffers(handle) == 0) {
         return Error{ErrorCode::STORAGE_FATAL, COMMIT_FLUSHFILEBUFFERS};

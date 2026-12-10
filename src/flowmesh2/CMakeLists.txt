@@ -212,6 +212,7 @@ if(BUILD_FLOWMESH2)
     netio/bip324_session.cpp
     netio/genesis_doc.cpp
     netio/https_sse_api.cpp
+    netio/local_files.cpp
     netio/mesh_handshake.cpp
     netio/tcp_mesh.cpp
   )
@@ -219,6 +220,7 @@ if(BUILD_FLOWMESH2)
     PRIVATE
       core_interface
       fm2_warnings
+      $<$<PLATFORM_ID:Windows>:advapi32>
     PUBLIC
       fm2_core
       bitcoin_common
@@ -260,6 +262,7 @@ if(BUILD_FLOWMESH2)
   # shared dev chain file. Both link fm2_dev and fm2_netio; no executable
   # here links bitcoin_node (guard rule 3: no V1 flowmesh:: symbol).
   add_executable(fm2_keygen dev/fm2_keygen_main.cpp)
+  add_windows_application_manifest(fm2_keygen)
   set_target_properties(fm2_keygen PROPERTIES OUTPUT_NAME fm2-keygen)
   target_link_libraries(fm2_keygen PRIVATE core_interface fm2_warnings fm2_dev fm2_netio fm2_verify)
   add_executable(fm2_devchain dev/fm2_devchain_main.cpp)
@@ -271,6 +274,7 @@ if(BUILD_FLOWMESH2)
   # stage: it links fm2_dev for the synthetic block source and dev budget.
   # The source feeds B3dFinalizedAdapter. Never bitcoin_node (guard rule 3).
   add_executable(fm2_daemon daemon/fm2d_main.cpp)
+  add_windows_application_manifest(fm2_daemon)
   set_target_properties(fm2_daemon PROPERTIES OUTPUT_NAME fm2d)
   target_link_libraries(fm2_daemon PRIVATE core_interface fm2_warnings fm2_dev fm2_netio fm2_verify)
 
@@ -301,6 +305,7 @@ if(BUILD_FLOWMESH2)
       OpenSSL::Crypto
   )
   add_executable(fm2_cli cli/fm2_cli_main.cpp)
+  add_windows_application_manifest(fm2_cli)
   set_target_properties(fm2_cli PROPERTIES OUTPUT_NAME fm2-cli)
   target_link_libraries(fm2_cli PRIVATE core_interface fm2_warnings fm2_clilib)
 

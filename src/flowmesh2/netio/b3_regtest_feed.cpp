@@ -56,7 +56,7 @@ void RequestDone(evhttp_request* req, void* context)
 
 Result<UniValue> Fetch(uint16_t port, const fs::path& cookie, const Anchor& after, uint32_t depth)
 {
-    std::ifstream file{fs::PathToString(cookie)};
+    std::ifstream file{static_cast<const std::filesystem::path&>(cookie)};
     std::array<char, 512> credentials{};
     if (!file.getline(credentials.data(), credentials.size()) || !std::string_view{credentials.data()}.starts_with("__cookie__:")) {
         return Error{ErrorCode::INVALID_INPUT, "could not read the B3 regtest RPC cookie"};

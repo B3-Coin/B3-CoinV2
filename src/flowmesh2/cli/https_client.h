@@ -26,12 +26,10 @@
  * hostname. A handshake whose peer key is not the pinned one is dropped
  * before a byte of the request leaves (VERIFY_FAILED HTTPS_PIN).
  *
- * Every step is bounded by `timeout_ms`: the TCP connect (non-blocking,
- * polled against the deadline), the handshake and each read (SO_RCVTIMEO
- * clipped to what is left of the deadline), and a whole Request (a wall-clock
- * deadline, so a trickling peer cannot hold the client). A reply is complete
- * only when its Content-Length or its chunk terminator says so; a connection
- * that drops before that is BUSY HTTPS_IO, never a truncated 200. Reply
+ * Connect, handshake, and application I/O wait on the nonblocking socket
+ * against a shared request deadline, so a trickling peer cannot hold the
+ * client. A reply is complete only when its Content-Length or chunk
+ * terminator says so. A prematurely closed connection is BUSY HTTPS_IO. Reply
  * bodies are capped (MAX_REPLY_BYTES) and chunked bodies are decoded
  * incrementally with the chunk size parsed as bounded hex (a malformed or
  * oversize chunk is DECODE HTTPS_RESPONSE). The host must be an IP literal
@@ -117,15 +115,16 @@ public:
     static std::optional<size_t> ContentLength(std::string_view headers);
 
 private:
-    Result<void> Connect(std::chrono::steady_clock::time_point deadline, uint32_t receive_timeout_ms);
+    Result<void> Connect(std::chrono::steady_clock::time_point deadline);
     void Disconnect();
-    Result<void> Write(std::string_view text);
+    Result<void> Write(std::string_view text, std::chrono::steady_clock::time_point deadline);
+    Result<int> Read(std::span<char> buffer, std::chrono::steady_clock::time_point deadline);
 
     std::string m_host;
     uint16_t m_port;
     std::string m_pin;
     uint32_t m_timeout_ms;
-    int m_fd{-1}; //!< the connected socket, for the per-read receive timeout
+    int m_fd{-1}; //!< the connected socket descriptor reported by OpenSSL
     SSL_CTX* m_ctx{nullptr};
     BIO* m_bio{nullptr};
     SSL* m_ssl{nullptr};

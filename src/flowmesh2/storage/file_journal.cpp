@@ -17,6 +17,7 @@
 #include <utility>
 
 #ifdef WIN32
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -35,6 +36,9 @@ namespace {
 Result<void> WriteAllAt(int fd, std::span<const unsigned char> bytes, uint64_t offset)
 {
 #ifdef WIN32
+    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return Error{ErrorCode::STORAGE_FATAL, JOURNAL_SEGMENT_WRITE};
+    }
     if (_lseeki64(fd, static_cast<__int64>(offset), SEEK_SET) < 0) return Error{ErrorCode::STORAGE_FATAL, JOURNAL_SEGMENT_WRITE};
     while (!bytes.empty()) {
         const unsigned int chunk{static_cast<unsigned int>(std::min<size_t>(bytes.size(), 1U << 30))};
@@ -60,7 +64,7 @@ Result<void> WriteAllAt(int fd, std::span<const unsigned char> bytes, uint64_t o
 Result<std::vector<unsigned char>> ReadWholeFile(const fs::path& path, uint64_t max_bytes)
 {
 #ifdef WIN32
-    const int fd{_wopen(path.c_str(), _O_RDONLY | _O_BINARY)};
+    const int fd{_wopen(path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT)};
 #else
     const int fd{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
 #endif
@@ -95,7 +99,7 @@ Result<std::vector<unsigned char>> ReadWholeFile(const fs::path& path, uint64_t 
 int OpenNewSegment(const fs::path& path)
 {
 #ifdef WIN32
-    return _wopen(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    return _wopen(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
 #else
     return open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 #endif
@@ -146,9 +150,17 @@ Result<int> LockJournalDir(const fs::path& dir)
 {
     const fs::path lock_path{dir / fs::u8path(std::string{LOCK_FILE_NAME})};
 #ifdef WIN32
-    const int fd{_wopen(lock_path.c_str(), _O_RDWR | _O_CREAT | _O_BINARY, _S_IREAD | _S_IWRITE)};
+    const int fd{_wopen(lock_path.c_str(), _O_RDWR | _O_CREAT | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE)};
     if (fd < 0) return Error{ErrorCode::STORAGE_FATAL, JOURNAL_DIR_LOCK};
-    return Ok(fd); // no advisory lock on this branch, which is not compiled on this host (O-24 pattern)
+    OVERLAPPED range{};
+    const HANDLE handle{reinterpret_cast<HANDLE>(_get_osfhandle(fd))};
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+        const DWORD error{GetLastError()};
+        CloseFd(fd);
+        if (error == ERROR_LOCK_VIOLATION) return Error{ErrorCode::BUSY, JOURNAL_DIR_LOCKED};
+        return Error{ErrorCode::STORAGE_FATAL, JOURNAL_DIR_LOCK};
+    }
+    return Ok(fd);
 #else
     const int fd{open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)};
     if (fd < 0) return Error{ErrorCode::STORAGE_FATAL, JOURNAL_DIR_LOCK};
@@ -160,6 +172,14 @@ Result<int> LockJournalDir(const fs::path& dir)
     }
     return Ok(fd);
 #endif
+}
+
+bool OnlyLockFile(const fs::path& dir, std::error_code& ec)
+{
+    for (fs::directory_iterator it{dir, ec}; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+        if (fs::PathToString(it->path().filename()) != LOCK_FILE_NAME) return false;
+    }
+    return !ec;
 }
 
 } // namespace
@@ -251,6 +271,17 @@ Result<int> FileJournal::CreateSegment(const fs::path& dir, uint64_t index, uint
         CloseFd(fd);
         return committed.error();
     }
+#ifdef WIN32
+    // CRT segment handles do not share delete access. Close the flushed
+    // temporary file before the write-through, no-replace rename.
+    if (_close(fd) != 0 || !MoveFileExW(temporary_path.c_str(), segment_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(temporary_path, ec);
+        return Error{ErrorCode::STORAGE_FATAL, JOURNAL_SEGMENT_CREATE};
+    }
+    const int published{_wopen(segment_path.c_str(), _O_RDWR | _O_BINARY | _O_NOINHERIT)};
+    if (published < 0) return Error{ErrorCode::STORAGE_FATAL, JOURNAL_SEGMENT_CREATE};
+    return Ok(published);
+#else
     fs::rename(temporary_path, segment_path, ec);
     if (ec) {
         CloseFd(fd);
@@ -262,6 +293,7 @@ Result<int> FileJournal::CreateSegment(const fs::path& dir, uint64_t index, uint
         return dir_committed.error();
     }
     return Ok(fd);
+#endif
 }
 
 Result<std::unique_ptr<FileJournal>> FileJournal::CreateNew(const fs::path& empty_dir, JournalRole role, uint64_t instance_id,
@@ -287,10 +319,14 @@ Result<std::unique_ptr<FileJournal>> FileJournal::CreateNewWithCommitHook(const 
 
     const Result<int> lock{LockJournalDir(empty_dir)};
     if (!lock.has_value()) return lock.error();
+    if (!OnlyLockFile(empty_dir, ec)) {
+        CloseFd(*lock);
+        return Error{ErrorCode::INVALID_INPUT, ec ? JOURNAL_DIR_MISSING : JOURNAL_DIR_NOT_EMPTY};
+    }
     const Result<int> fd{CreateSegment(empty_dir, 0, segment_bytes)};
     if (!fd.has_value()) {
         CloseFd(*lock);
-        fs::remove(empty_dir / fs::u8path(std::string{LOCK_FILE_NAME}), ec); // the directory is empty again
+        // Keep the lock-file identity stable for any other process opening it.
         return fd.error();
     }
     return Ok(std::unique_ptr<FileJournal>{new FileJournal{role, instance_id, observer, empty_dir, *lock, *fd, segment_bytes, commit}});
@@ -306,7 +342,7 @@ bool AllZeroBytes(std::span<const unsigned char> bytes)
 int OpenSegmentForWriting(const fs::path& path)
 {
 #ifdef WIN32
-    return _wopen(path.c_str(), _O_RDWR | _O_BINARY);
+    return _wopen(path.c_str(), _O_RDWR | _O_BINARY | _O_NOINHERIT);
 #else
     return open(path.c_str(), O_RDWR | O_CLOEXEC);
 #endif

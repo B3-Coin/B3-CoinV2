@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <common/system.h>
+#include <compat/compat.h>
 #include <flowmesh2/cli/https_client.h>
 #include <flowmesh2/cli/outbox.h>
 #include <flowmesh2/cli/reply_json.h>
@@ -18,8 +20,6 @@
 #include <util/fs.h>
 #include <util/strencodings.h>
 #include <util/translation.h>
-
-#include <arpa/inet.h>
 
 #include <algorithm>
 #include <charconv>
@@ -173,7 +173,8 @@ UniValue Str(std::string_view s) { return UniValue{std::string{s}}; }
 
 std::optional<std::string> ReadFile(const std::string& path)
 {
-    std::ifstream in{path};
+    const std::filesystem::path file{fs::PathFromString(path)};
+    std::ifstream in{file};
     if (!in) return std::nullopt;
     std::stringstream buffer;
     buffer << in.rdbuf();
@@ -1072,6 +1073,7 @@ int main(int argc, char** argv)
         opt.command = arg;
     }
     if (opt.command.empty()) return Usage("a command is required");
+    if (!SetupNetworking()) return Fail("BUSY", HTTPS_CONNECT);
     const ECC_Context ecc;
     if (opt.command == "keygen") return CmdKeygen(opt);
     if (opt.command == "account") return CmdAccount(opt);

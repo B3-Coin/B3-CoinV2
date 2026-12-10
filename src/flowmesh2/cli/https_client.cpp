@@ -4,16 +4,17 @@
 
 #include <flowmesh2/cli/https_client.h>
 
+#include <compat/compat.h>
 #include <flowmesh2/netio/api_json.h>
+#include <util/time.h>
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
-#include <fcntl.h>
+#ifndef WIN32
 #include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +22,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace flowmesh2::cli {
@@ -44,13 +46,33 @@ int64_t RemainingMs(Clock::time_point deadline)
     return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
 }
 
-void SetSocketTimeouts(int fd, uint32_t ms)
+Result<void> WaitForSocket(int fd, bool read, bool write, Clock::time_point deadline, std::string_view failure)
 {
-    timeval tv{};
-    tv.tv_sec = static_cast<time_t>(ms / 1000);
-    tv.tv_usec = static_cast<suseconds_t>((ms % 1000) * 1000);
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    for (;;) {
+        const int64_t remaining{RemainingMs(deadline)};
+        if (remaining <= 0) return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
+        const int timeout{static_cast<int>(std::min<int64_t>(remaining, std::numeric_limits<int>::max()))};
+#ifdef WIN32
+        // A failed nonblocking Winsock connect is reported in the exception set.
+        const SOCKET socket{static_cast<SOCKET>(fd)};
+        fd_set readable, writable, failed;
+        FD_ZERO(&readable);
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        if (read) FD_SET(socket, &readable);
+        if (write) FD_SET(socket, &writable);
+        FD_SET(socket, &failed);
+        const timeval wait{MillisToTimeval(timeout)};
+        const int ready{::select(0, &readable, &writable, &failed, &wait)};
+#else
+        pollfd socket{fd, 0, 0};
+        if (read) socket.events |= POLLIN;
+        if (write) socket.events |= POLLOUT;
+        const int ready{::poll(&socket, 1, timeout)};
+#endif
+        if (ready > 0) return Ok();
+        if (ready == SOCKET_ERROR && WSAGetLastError() != WSAEINTR) return Error{ErrorCode::BUSY, failure};
+    }
 }
 
 } // namespace
@@ -165,7 +187,7 @@ std::optional<size_t> HttpsClient::ContentLength(std::string_view headers)
     return value;
 }
 
-Result<void> HttpsClient::Connect(Clock::time_point deadline, uint32_t receive_timeout_ms)
+Result<void> HttpsClient::Connect(Clock::time_point deadline)
 {
     Disconnect();
     if (!PinWellFormed(m_pin)) return Error{ErrorCode::INVALID_INPUT, HTTPS_PIN_SHAPE};
@@ -183,54 +205,31 @@ Result<void> HttpsClient::Connect(Clock::time_point deadline, uint32_t receive_t
         Disconnect();
         return Error{ErrorCode::BUSY, HTTPS_CONNECT};
     }
-    BIO_set_nbio(tcp, 1);
-    // BIO_do_connect is called again only after poll() says the socket moved: called while the connect is still pending it
-    // spins inside OpenSSL until the kernel's SYN timeout (bss_conn.c, BLOCKED_CONNECT), well past any deadline of ours.
-    bool ask{true};
-    for (;;) {
-        if (ask) {
-            if (BIO_do_connect(tcp) > 0) break;
-            if (!BIO_should_retry(tcp)) {
-                BIO_free_all(tcp);
-                Disconnect();
-                return Error{ErrorCode::BUSY, HTTPS_CONNECT};
-            }
-        }
-        const int64_t left{RemainingMs(deadline)};
-        if (left <= 0) {
-            BIO_free_all(tcp);
-            Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
-        }
-        int fd{-1};
-        if (BIO_get_fd(tcp, &fd) < 0 || fd < 0) {
-            BIO_free_all(tcp);
-            Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_CONNECT};
-        }
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT | POLLIN;
-        const int moved{::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(left, 1000)))};
-        if (moved < 0 && errno != EINTR) {
-            BIO_free_all(tcp);
-            Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_CONNECT};
-        }
-        ask = moved > 0;
+    if (BIO_set_nbio(tcp, 1) != 1) {
+        BIO_free_all(tcp);
+        Disconnect();
+        return Error{ErrorCode::BUSY, HTTPS_CONNECT};
     }
-    // Connected: back to a blocking socket (BIO_set_nbio only steers the connect) with receive and send timeouts clipped to the
-    // deadline for the handshake.
-    BIO_set_nbio(tcp, 0);
-    m_fd = -1;
+    // Ask OpenSSL again only after readiness. Retrying while the connect is
+    // still pending can spin inside OpenSSL until the kernel's SYN timeout.
+    while (BIO_do_connect(tcp) <= 0) {
+        int fd{-1};
+        if (!BIO_should_retry(tcp) || BIO_get_fd(tcp, &fd) < 0 || fd < 0) {
+            BIO_free_all(tcp);
+            Disconnect();
+            return Error{ErrorCode::BUSY, HTTPS_CONNECT};
+        }
+        if (const Result<void> ready{WaitForSocket(fd, true, true, deadline, HTTPS_CONNECT)}; !ready.has_value()) {
+            BIO_free_all(tcp);
+            Disconnect();
+            return ready.error();
+        }
+    }
     if (BIO_get_fd(tcp, &m_fd) < 0 || m_fd < 0) {
         BIO_free_all(tcp);
         Disconnect();
         return Error{ErrorCode::BUSY, HTTPS_CONNECT};
     }
-    const int flags{::fcntl(m_fd, F_GETFL, 0)};
-    if (flags >= 0) (void)::fcntl(m_fd, F_SETFL, flags & ~O_NONBLOCK);
-    SetSocketTimeouts(m_fd, static_cast<uint32_t>(std::clamp<int64_t>(RemainingMs(deadline), 1, m_timeout_ms)));
     BIO* ssl_bio{BIO_new_ssl(m_ctx, /*client=*/1)};
     if (ssl_bio == nullptr) {
         BIO_free_all(tcp);
@@ -243,20 +242,17 @@ Result<void> HttpsClient::Connect(Clock::time_point deadline, uint32_t receive_t
         Disconnect();
         return Error{ErrorCode::BUSY, HTTPS_CONNECT};
     }
-    for (;;) {
-        if (BIO_do_handshake(m_bio) > 0) break;
+    while (BIO_do_handshake(m_bio) <= 0) {
         if (!BIO_should_retry(m_bio)) {
             Disconnect();
             return Error{ErrorCode::BUSY, HTTPS_CONNECT};
         }
-        const int64_t left{RemainingMs(deadline)}; // a receive timeout fired inside the handshake: look at the clock
-        if (left <= 0) {
+        const Result<void> ready{WaitForSocket(m_fd, BIO_should_read(m_bio), BIO_should_write(m_bio), deadline, HTTPS_CONNECT)};
+        if (!ready.has_value()) {
             Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
+            return ready.error();
         }
-        SetSocketTimeouts(m_fd, static_cast<uint32_t>(std::clamp<int64_t>(left, 1, m_timeout_ms)));
     }
-    SetSocketTimeouts(m_fd, receive_timeout_ms);
     X509* cert{SSL_get1_peer_certificate(m_ssl)};
     const std::string seen{SpkiFingerprint(cert)};
     if (cert != nullptr) X509_free(cert);
@@ -277,29 +273,46 @@ void HttpsClient::Disconnect()
     m_fd = -1;
 }
 
-Result<void> HttpsClient::Write(std::string_view text)
+Result<void> HttpsClient::Write(std::string_view text, Clock::time_point deadline)
 {
     size_t done{0};
     while (done < text.size()) {
+        if (Clock::now() >= deadline) return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
         const int n{BIO_write(m_bio, text.data() + done, static_cast<int>(text.size() - done))};
-        if (n <= 0) return Error{ErrorCode::BUSY, HTTPS_IO};
-        done += static_cast<size_t>(n);
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            continue;
+        }
+        if (!BIO_should_retry(m_bio)) return Error{ErrorCode::BUSY, HTTPS_IO};
+        const Result<void> ready{WaitForSocket(m_fd, BIO_should_read(m_bio), BIO_should_write(m_bio), deadline, HTTPS_IO)};
+        if (!ready.has_value()) return ready.error();
     }
     return Ok();
+}
+
+Result<int> HttpsClient::Read(std::span<char> buffer, Clock::time_point deadline)
+{
+    while (Clock::now() < deadline) {
+        const int n{BIO_read(m_bio, buffer.data(), static_cast<int>(buffer.size()))};
+        if (n > 0 || !BIO_should_retry(m_bio)) return Ok(n);
+        const Result<void> ready{WaitForSocket(m_fd, BIO_should_read(m_bio), BIO_should_write(m_bio), deadline, HTTPS_IO)};
+        if (!ready.has_value()) return ready.error();
+    }
+    return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
 }
 
 Result<HttpResponse> HttpsClient::Request(std::string_view method, std::string_view path, std::span<const unsigned char> body,
                                           std::string_view content_type)
 {
     const Clock::time_point deadline{Clock::now() + std::chrono::milliseconds{m_timeout_ms}};
-    if (const Result<void> connected{Connect(deadline, m_timeout_ms)}; !connected.has_value()) return connected.error();
+    if (const Result<void> connected{Connect(deadline)}; !connected.has_value()) return connected.error();
     std::string request{std::string{method} + " " + std::string{path} + " HTTP/1.1\r\nHost: " + HostForUrl(m_host) + "\r\nConnection: close\r\n"};
     if (!body.empty() || method == "POST") {
         request += "Content-Type: " + std::string{content_type} + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     }
     request += "\r\n";
     request.append(reinterpret_cast<const char*>(body.data()), body.size());
-    if (const Result<void> written{Write(request)}; !written.has_value()) {
+    if (const Result<void> written{Write(request, deadline)}; !written.has_value()) {
         Disconnect();
         return written.error();
     }
@@ -307,13 +320,12 @@ Result<HttpResponse> HttpsClient::Request(std::string_view method, std::string_v
     bool closed{false};
     char buf[4096];
     for (;;) {
-        const int64_t left{RemainingMs(deadline)};
-        if (left <= 0) {
+        const Result<int> read{Read(buf, deadline)};
+        if (!read.has_value()) {
             Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
+            return read.error();
         }
-        SetSocketTimeouts(m_fd, static_cast<uint32_t>(std::clamp<int64_t>(left, 1, m_timeout_ms)));
-        const int n{BIO_read(m_bio, buf, sizeof(buf))};
+        const int n{*read};
         if (n > 0) {
             raw.append(buf, static_cast<size_t>(n));
             if (raw.size() > MAX_REPLY_BYTES) {
@@ -321,11 +333,6 @@ Result<HttpResponse> HttpsClient::Request(std::string_view method, std::string_v
                 return Error{ErrorCode::OVERSIZE, HTTPS_OVERSIZE};
             }
             continue;
-        }
-        if (n < 0 && BIO_should_retry(m_bio)) {
-            // The receive timeout fired without data: the seat is too slow, not finished.
-            Disconnect();
-            return Error{ErrorCode::BUSY, HTTPS_TIMEOUT};
         }
         closed = n == 0; // a clean close (Connection: close); anything else dropped the connection
         break;
@@ -357,14 +364,13 @@ Result<HttpResponse> HttpsClient::Request(std::string_view method, std::string_v
 Result<HttpResponse> HttpsClient::Stream(std::string_view path, const std::function<bool(const SseEvent&)>& on_event, uint32_t limit_ms)
 {
     const Clock::time_point deadline{Clock::now() + std::chrono::milliseconds{limit_ms}};
-    // The connect and handshake get the whole timeout; the stream's reads then wake twice a second to look at the clock.
-    if (const Result<void> connected{Connect(Clock::now() + std::chrono::milliseconds{m_timeout_ms}, std::min<uint32_t>(m_timeout_ms, 500))};
+    if (const Result<void> connected{Connect(std::min(deadline, Clock::now() + std::chrono::milliseconds{m_timeout_ms}))};
         !connected.has_value()) {
         return connected.error();
     }
     const std::string request{"GET " + std::string{path} + " HTTP/1.1\r\nHost: " + HostForUrl(m_host) +
                               "\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"};
-    if (const Result<void> written{Write(request)}; !written.has_value()) {
+    if (const Result<void> written{Write(request, deadline)}; !written.has_value()) {
         Disconnect();
         return written.error();
     }
@@ -375,9 +381,14 @@ Result<HttpResponse> HttpsClient::Stream(std::string_view path, const std::funct
     ChunkDecoder chunks;
     std::string plain; // the body when not chunked
     char buf[4096];
+    bool timed_out{false};
     while (Clock::now() < deadline) {
-        const int n{BIO_read(m_bio, buf, sizeof(buf))};
-        if (n < 0 && BIO_should_retry(m_bio)) continue; // the receive timeout: look at the clock again
+        const Result<int> read{Read(buf, deadline)};
+        if (!read.has_value()) {
+            timed_out = read.error().detail == HTTPS_TIMEOUT;
+            break;
+        }
+        const int n{*read};
         if (n <= 0) break;
         std::string_view bytes{buf, static_cast<size_t>(n)};
         if (!head_done) {
@@ -457,7 +468,7 @@ Result<HttpResponse> HttpsClient::Stream(std::string_view path, const std::funct
         }
         if (chunks.Done()) break;
     }
-    const bool timed_out{Clock::now() >= deadline};
+    timed_out = timed_out || Clock::now() >= deadline;
     Disconnect();
     if (!head_done) {
         if (raw.empty()) return Error{ErrorCode::BUSY, timed_out ? HTTPS_TIMEOUT : HTTPS_IO};

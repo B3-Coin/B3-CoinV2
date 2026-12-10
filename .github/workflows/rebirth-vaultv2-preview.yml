@@ -1,0 +1,165 @@
+name: Rebirth VaultV2 preview builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rebirth-integration]
+    tags: ['rebirth-vaultv2-preview.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebirth-vaultv2-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VAULTV2_CONFIGURE: >-
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_DAEMON=ON -DBUILD_CLI=ON
+    -DBUILD_GUI=OFF -DBUILD_TESTS=ON -DENABLE_WALLET=ON -DENABLE_IPC=OFF
+    -DBUILD_FLOWMESH2_FOUNDATION_TESTS=ON -DBUILD_FLOWMESH2=ON
+    -DENABLE_REGTEST_SETTLEMENT=ON -DWITH_CCACHE=OFF
+  VAULTV2_TARGETS: b3coind b3coin-cli fm2_daemon fm2_keygen fm2_cli
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      VAULTV2_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+          key: vaultv2-depends-${{ matrix.runner }}-${{ hashFiles('depends/**') }}
+      - name: Build pinned dependencies
+        shell: bash
+        run: |
+          test "$(uname -m)" = "$VAULTV2_ARCH"
+          brew install cmake make pkgconf
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          test -d "$sdk/usr/include/c++/v1"
+          gmake -C depends -j3 HOST="$VAULTV2_ARCH-apple-darwin" NO_QT=1 NO_IPC=1 NO_ZMQ=1 \
+            OSX_SDK="$sdk" OSX_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)" OSX_MIN_VERSION=15.0 \
+            darwin_AR="$(xcrun --find ar)" darwin_RANLIB="$(xcrun --find ranlib)" darwin_STRIP="$(xcrun --find strip)"
+      - name: Build and verify the macOS tools
+        shell: bash
+        run: |
+          read -r -a configure <<< "$VAULTV2_CONFIGURE"
+          read -r -a targets <<< "$VAULTV2_TARGETS"
+          cmake -S . -B build-vaultv2 --toolchain "depends/$VAULTV2_ARCH-apple-darwin/toolchain.cmake" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 "${configure[@]}"
+          cmake --build build-vaultv2 --parallel 3 --target "${targets[@]}"
+          for binary in b3coind b3coin-cli fm2d fm2-keygen fm2-cli; do
+            path="build-vaultv2/bin/$binary"
+            test "$(lipo -archs "$path")" = "$VAULTV2_ARCH"
+            otool -L "$path" | awk 'NR > 1 {print $1}' | while IFS= read -r library; do
+              case "$library" in
+                /usr/lib/*|/System/Library/*) ;;
+                *) echo "Unexpected dependency in $binary: $library" >&2; exit 1 ;;
+              esac
+            done
+            codesign --force --sign - "$path"
+            codesign --verify --strict "$path"
+          done
+      - name: Package and run the demo from the archive
+        shell: bash
+        run: |
+          platform="macos-$VAULTV2_ARCH"
+          python3 -B contrib/flowmesh2/package_preview.py --source-root . --bin-dir build-vaultv2/bin \
+            --depends-sources depends/sources --output-dir out --platform "$platform"
+          extracted="$RUNNER_TEMP/VaultV2 extracted"
+          ditto -x -k "out/b3-rebirth-vaultv2-preview-$platform.zip" "$extracted"
+          python3 -B "$extracted/b3-rebirth-vaultv2-preview-$platform/run-demo.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebirth-vaultv2-macos-${{ matrix.arch }}-${{ github.sha }}
+          path: out/
+          if-no-files-found: error
+
+  windows-build:
+    name: Compile Windows x64 tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the Windows cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake curl pkgconf g++-mingw-w64-x86-64-posix
+      - uses: actions/cache@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+          key: vaultv2-depends-ubuntu-24.04-mingw-${{ hashFiles('depends/**') }}
+      - name: Build pinned dependencies and tools
+        shell: bash
+        run: |
+          read -r -a configure <<< "$VAULTV2_CONFIGURE"
+          read -r -a targets <<< "$VAULTV2_TARGETS"
+          make -C depends -j4 HOST=x86_64-w64-mingw32 NO_QT=1 NO_IPC=1 NO_ZMQ=1
+          cmake -S . -B build-vaultv2 --toolchain depends/x86_64-w64-mingw32/toolchain.cmake \
+            -DCMAKE_EXE_LINKER_FLAGS=-static "${configure[@]}"
+          cmake --build build-vaultv2 --parallel 4 --target "${targets[@]}"
+      - name: Verify Windows executables and package
+        shell: bash
+        run: |
+          for binary in b3coind b3coin-cli fm2d fm2-keygen fm2-cli; do
+            path="build-vaultv2/bin/$binary.exe"
+            x86_64-w64-mingw32-objdump -f "$path" | grep -q 'file format pei-x86-64'
+            x86_64-w64-mingw32-objdump -p "$path" | awk '/DLL Name:/ {print tolower($3)}' | while IFS= read -r dll; do
+              case "$dll" in
+                api-ms-win-*.dll|advapi32.dll|bcrypt.dll|crypt32.dll|dnsapi.dll|gdi32.dll|iphlpapi.dll|kernel32.dll|kernelbase.dll|msvcrt.dll|ncrypt.dll|ntdll.dll|ole32.dll|psapi.dll|rpcrt4.dll|secur32.dll|shell32.dll|shlwapi.dll|ucrtbase.dll|user32.dll|userenv.dll|version.dll|winhttp.dll|winmm.dll|ws2_32.dll) ;;
+                *) echo "Unexpected dependency in $binary.exe: $dll" >&2; exit 1 ;;
+              esac
+            done
+          done
+          python3 -B contrib/flowmesh2/package_preview.py --source-root . --bin-dir build-vaultv2/bin \
+            --depends-sources depends/sources --output-dir out --platform windows-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-candidate-awaiting-native-test
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    name: Windows x64
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-candidate-awaiting-native-test
+          path: out
+      - name: Run the demo from the archive
+        shell: pwsh
+        run: |
+          $extracted = Join-Path $env:RUNNER_TEMP 'VaultV2 extracted'
+          Expand-Archive -LiteralPath 'out/b3-rebirth-vaultv2-preview-windows-x86_64.zip' -DestinationPath $extracted
+          $demo = Join-Path $extracted 'b3-rebirth-vaultv2-preview-windows-x86_64/run-demo.py'
+          python -B $demo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebirth-vaultv2-windows-x86_64-${{ github.sha }}
+          path: out/
+          if-no-files-found: error

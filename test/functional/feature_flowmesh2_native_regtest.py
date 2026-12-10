@@ -7,6 +7,7 @@
 import json
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from hashlib import sha256
@@ -193,6 +194,10 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
             ]
             if self.options.settlement and seat == 0:
                 args += ["--b3-checkpoint-out", self.checkpoint_output]
+            if sys.platform == "win32":
+                stop_file = datadir / "fm2d.stop"
+                stop_file.unlink(missing_ok=True)
+                args += ["--stop-file", stop_file]
             self.seats[seat] = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         return ready
 
@@ -218,7 +223,10 @@ class FlowMesh2NativeRegtestTest(FlowMeshReleaseTest):
     def stop_seat(self, seat):
         process = self.seats.pop(seat)
         if process.poll() is None:
-            process.terminate()
+            if sys.platform == "win32":
+                (self.work / f"seat{seat}" / "fm2d.stop").touch()
+            else:
+                process.terminate()
         try:
             return process.wait(timeout=15)
         except subprocess.TimeoutExpired:

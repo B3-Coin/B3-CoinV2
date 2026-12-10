@@ -14,8 +14,7 @@
 #include <sync.h>
 #include <util/sock.h>
 
-#include <sys/socket.h>
-#include <unistd.h>
+#include <event2/util.h>
 
 #include <algorithm>
 #include <atomic>
@@ -92,8 +91,7 @@ struct TcpSeatMesh::Impl {
     std::shared_ptr<Sock> listener;
     uint16_t listen_port{0};
     std::shared_ptr<Sock> wake_read;
-    int wake_read_fd{-1}; //!< the pipe's read end, drained with read() (recv fails on a pipe)
-    int wake_write{-1};
+    std::unique_ptr<Sock> wake_write GUARDED_BY(mutex);
 
     // The network thread's own state (no lock: only it touches these).
     std::vector<std::unique_ptr<Conn>> conns;
@@ -115,7 +113,7 @@ struct TcpSeatMesh::Impl {
     Result<void> Start() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void Run() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void Step() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
-    void Wake();
+    void Wake() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void AcceptAll() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void DialDue() EXCLUSIVE_LOCKS_REQUIRED(!mutex);
     void OnReadable(Conn& conn) EXCLUSIVE_LOCKS_REQUIRED(!mutex);
@@ -201,13 +199,24 @@ Result<void> TcpSeatMesh::Impl::Start()
     listen_port = bound_service.GetPort();
     listener = std::shared_ptr<Sock>{std::move(sock)};
 
-    // The wake pipe.
-    int fds[2];
-    if (::pipe(fds) != 0) return Error{ErrorCode::STORAGE_FATAL, TCP_MESH_WAKE};
-    wake_read = std::make_shared<Sock>(static_cast<SOCKET>(fds[0]));
-    wake_read_fd = fds[0];
-    wake_write = fds[1];
-    if (!wake_read->SetNonBlocking()) return Error{ErrorCode::STORAGE_FATAL, TCP_MESH_WAKE};
+    // Winsock can wait on sockets only. Libevent uses a local TCP pair there.
+#ifdef WIN32
+    constexpr int wake_family{AF_INET};
+#else
+    constexpr int wake_family{AF_UNIX};
+#endif
+    evutil_socket_t wake[2];
+    if (evutil_socketpair(wake_family, SOCK_STREAM, 0, wake) != 0) return Error{ErrorCode::STORAGE_FATAL, TCP_MESH_WAKE};
+    auto reader{std::make_shared<Sock>(static_cast<SOCKET>(wake[0]))};
+    auto writer{std::make_unique<Sock>(static_cast<SOCKET>(wake[1]))};
+    if (!reader->SetNonBlocking() || !reader->IsSelectable() || !writer->SetNonBlocking()) {
+        return Error{ErrorCode::STORAGE_FATAL, TCP_MESH_WAKE};
+    }
+    wake_read = std::move(reader);
+    {
+        LOCK(mutex);
+        wake_write = std::move(writer);
+    }
 
     // Dial the higher seats on every lane.
     for (uint32_t seat{cfg.mesh.self_seat + 1}; seat < cfg.mesh.seat_count; ++seat) {
@@ -233,22 +242,21 @@ void TcpSeatMesh::Stop()
         if (m_impl->thread.joinable()) m_impl->thread.join();
         m_impl->conns.clear();
         m_impl->listener.reset();
-        m_impl->wake_read.reset();
-        if (m_impl->wake_write >= 0) {
-            ::close(m_impl->wake_write);
-            m_impl->wake_write = -1;
+        {
+            LOCK(m_impl->mutex);
+            m_impl->wake_write.reset();
         }
+        m_impl->wake_read.reset();
     }
 }
 
 void TcpSeatMesh::Impl::Wake()
 {
-    if (wake_write < 0) return;
+    LOCK(mutex);
+    if (!wake_write) return;
     const unsigned char byte{1};
-    // Best effort: the pipe is non-blocking, and a full pipe means the loop is awake
-    // already. glibc marks write() warn_unused_result and GCC does not accept a (void)
-    // cast as a use, so the result is kept (fm2_warnings makes it an error).
-    [[maybe_unused]] const ssize_t written{::write(wake_write, &byte, 1)};
+    // A full nonblocking socket already has a wake-up pending.
+    while (wake_write->Send(&byte, 1, MSG_NOSIGNAL) < 0 && WSAGetLastError() == WSAEINTR) {}
 }
 
 void TcpSeatMesh::Impl::Run()
@@ -302,13 +310,9 @@ void TcpSeatMesh::Impl::Step()
     const Ms timeout{std::max<int64_t>(1, std::chrono::duration_cast<Ms>(next_wake - now).count())};
     (void)listener->WaitMany(timeout, events);
 
-    // The wake pipe: drain it with read(), not recv(): recv fails on a pipe (ENOTSOCK), so the byte Wake() wrote was never
-    // taken out, the pipe stayed readable and the thread spun from the first Transmit on (found by the step counter the
-    // review fixes added, 2026-11-17).
     if (const auto it{events.find(wake_read)}; it != events.end() && (it->second.occurred & Sock::RECV) != 0) {
         unsigned char buf[64];
-        while (::read(wake_read_fd, buf, sizeof(buf)) > 0) {
-        }
+        while (wake_read->Recv(buf, sizeof(buf), 0) > 0) {}
     }
     if (const auto it{events.find(listener)}; it != events.end() && (it->second.occurred & Sock::RECV) != 0) AcceptAll();
     const Clock::time_point after{Clock::now()};
@@ -436,7 +440,7 @@ void TcpSeatMesh::Impl::DialDue()
         const int rc{conn->sock->Connect(reinterpret_cast<struct sockaddr*>(&storage), len)};
         if (rc == SOCKET_ERROR) {
             const int err{WSAGetLastError()};
-            if (err != WSAEINPROGRESS && err != WSAEWOULDBLOCK && err != EINTR) continue;
+            if (err != WSAEINPROGRESS && err != WSAEWOULDBLOCK && err != WSAEINTR) continue;
             conn->state = ConnState::CONNECTING;
         } else {
             conn->state = ConnState::KEY_EXCHANGE;

@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <common/system.h>
+#include <compat/compat.h>
 #include <flowmesh2/chain/b3d_adapter.h>
 #include <flowmesh2/core/params.h>
 #include <flowmesh2/dev/dev_budget.h>
@@ -12,12 +14,14 @@
 #include <flowmesh2/netio/api_json.h>
 #include <flowmesh2/netio/b3_regtest_feed.h>
 #include <flowmesh2/netio/genesis_doc.h>
+#include <flowmesh2/netio/local_files.h>
 #include <flowmesh2/seat/seat_node.h>
 #include <flowmesh2/storage/file_journal.h>
 #include <flowmesh2/verify/regtest_checkpoint.h>
 #include <key.h>
 #include <logging.h>
 #include <random.h>
+#include <support/cleanse.h>
 #include <sync.h>
 #include <univalue.h>
 #include <util/fs.h>
@@ -26,7 +30,9 @@
 #include <util/translation.h>
 
 #include <csignal>
-#include <unistd.h>
+#ifdef WIN32
+#include <process.h>
+#endif
 
 #include <charconv>
 #include <chrono>
@@ -56,7 +62,7 @@
  *         --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>] [--b3-checkpoint-out <file>])
  *        [--listen <ip>] [--mesh-port <port>]
  *        [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms 1000]
- *        [--log console|file|both]
+ *        [--log console|file|both] [--stop-file <path>]
  *
  * Start: the genesis document gives the seat set, the genesis head, the mesh
  * endpoints and the API ports; <keys>/seat.key (BLS IKM) and
@@ -92,7 +98,8 @@ int Usage(std::string_view problem)
               << "usage: fm2d --datadir <dir> --genesis <genesis.json> --seat <i> --keys <dir>\n"
               << "            (--devchain <file> [--dev-finality-depth <blocks>] |\n"
               << "             --b3-rpc-port <port> --b3-cookie <file> [--b3-depth <blocks>] [--b3-checkpoint-out <file>])\n"
-              << "            [--listen <ip>] [--mesh-port <port>] [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms <ms>] [--log console|file|both]\n";
+              << "            [--listen <ip>] [--mesh-port <port>] [--api-bind <ip>] [--api-port <port>] [--heartbeat-ms <ms>]\n"
+              << "            [--log console|file|both] [--stop-file <path>]\n";
     return 2;
 }
 
@@ -106,7 +113,7 @@ std::optional<uint64_t> ParseU64(std::string_view text)
 
 std::optional<std::string> ReadFile(const fs::path& path)
 {
-    std::ifstream in{fs::PathToString(path)};
+    std::ifstream in{static_cast<const std::filesystem::path&>(path)};
     if (!in) return std::nullopt;
     std::stringstream buffer;
     buffer << in.rdbuf();
@@ -115,14 +122,24 @@ std::optional<std::string> ReadFile(const fs::path& path)
 
 std::optional<std::array<unsigned char, 32>> ReadKeyFile(const fs::path& path)
 {
-    const std::optional<std::string> text{ReadFile(path)};
-    if (!text.has_value()) return std::nullopt;
-    std::string hex{*text};
-    while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.pop_back();
-    const std::optional<std::vector<unsigned char>> bytes{netio::FromHex(hex)};
-    if (!bytes.has_value() || bytes->size() != 32) return std::nullopt;
+    const auto opened{netio::OpenPrivateFile(path)};
+    if (!opened.has_value()) return std::nullopt;
+    std::array<char, 128> text{};
+    std::setvbuf(*opened, nullptr, _IONBF, 0);
+    const size_t got{std::fread(text.data(), 1, text.size(), *opened)};
+    const bool read{std::ferror(*opened) == 0 && got != 0 && got != text.size()};
+    std::fclose(*opened);
+    std::string_view hex{text.data(), got};
+    while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.remove_suffix(1);
+    auto bytes{read ? netio::FromHex(hex) : std::nullopt};
+    memory_cleanse(text.data(), text.size());
+    if (!bytes.has_value() || bytes->size() != 32) {
+        if (bytes.has_value()) memory_cleanse(bytes->data(), bytes->size());
+        return std::nullopt;
+    }
     std::array<unsigned char, 32> out{};
     std::copy(bytes->begin(), bytes->end(), out.begin());
+    memory_cleanse(bytes->data(), bytes->size());
     return out;
 }
 
@@ -132,31 +149,6 @@ bool DirHasFiles(const fs::path& dir)
     if (!fs::is_directory(dir, ec)) return false;
     const fs::directory_iterator it{dir, ec};
     return !ec && it != fs::directory_iterator{};
-}
-
-bool WriteCheckpoint(const fs::path& path, const std::string& payload)
-{
-    // The witness exposes every account leaf. Create a private temporary file
-    // in the destination directory, then publish the complete document.
-    std::string temporary{fs::PathToString(path) + ".tmp.XXXXXX"};
-    const int fd{::mkstemp(temporary.data())};
-    if (fd < 0) return false;
-    FILE* file{::fdopen(fd, "wb")};
-    bool written{false};
-    if (file != nullptr) {
-        written = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
-        written = std::fclose(file) == 0 && written;
-    } else {
-        ::close(fd);
-    }
-    const fs::path tmp{fs::PathFromString(temporary)};
-    std::error_code error;
-    if (written) {
-        fs::rename(tmp, path, error);
-        if (!error) return true;
-    }
-    fs::remove(tmp, error);
-    return false;
 }
 
 //! One optional worker. The seat hands it at most one pending durable view.
@@ -255,7 +247,8 @@ private:
         artifact.pushKV("liability_atoms", UniValue{totals->liabilities});
         artifact.pushKV("withdrawal_atoms", UniValue{totals->effects});
         artifact.pushKV("proof", UniValue{netio::ToHex(proof)});
-        if (!WriteCheckpoint(m_path, artifact.write() + "\n")) {
+        // The witness includes every account leaf.
+        if (!netio::ReplaceLocalFile(m_path, artifact.write() + "\n", netio::LocalFileAccess::PRIVATE)) {
             return Error{ErrorCode::STORAGE_FATAL, "could not publish the regtest checkpoint file"};
         }
         return Ok();
@@ -316,6 +309,7 @@ struct Options {
     fs::path b3_cookie;
     std::optional<uint32_t> b3_depth;
     fs::path b3_checkpoint_out;
+    fs::path stop_file;
     std::string listen{"127.0.0.1"};
     std::optional<uint16_t> mesh_port;
     std::string api_bind{"127.0.0.1"};
@@ -334,7 +328,7 @@ int Fail(std::string_view what, const Error& error)
 
 } // namespace
 
-int main(int argc, char** argv)
+MAIN_FUNCTION
 {
     Options opt;
     for (int i{1}; i < argc; ++i) {
@@ -372,6 +366,9 @@ int main(int argc, char** argv)
         } else if (arg == "--b3-checkpoint-out") {
             if (value.empty()) return Usage("empty B3 checkpoint output path");
             opt.b3_checkpoint_out = fs::PathFromString(value);
+        } else if (arg == "--stop-file") {
+            if (value.empty()) return Usage("empty stop file path");
+            opt.stop_file = fs::PathFromString(value);
         } else if (arg == "--listen") {
             opt.listen = value;
         } else if (arg == "--mesh-port") {
@@ -405,6 +402,9 @@ int main(int argc, char** argv)
         return Usage("choose a synthetic chain file or the B3 regtest RPC port and cookie");
     }
     std::error_code ec;
+    if (!opt.stop_file.empty() && (std::filesystem::exists(opt.stop_file, ec) || ec)) {
+        return Usage("stop file is already present or inaccessible");
+    }
     fs::create_directories(opt.datadir, ec);
 
     // Logging and signals.
@@ -417,7 +417,12 @@ int main(int argc, char** argv)
     g_interrupt = &interrupt;
     std::signal(SIGINT, OnSignal);
     std::signal(SIGTERM, OnSignal);
+#ifdef WIN32
+    std::signal(SIGBREAK, OnSignal);
+#else
     std::signal(SIGPIPE, SIG_IGN);
+#endif
+    if (!SetupNetworking()) return Fail("network", Error{ErrorCode::STORAGE_FATAL, "cannot initialize sockets"});
     util::ThreadRename("fm2d-seal");
     const ECC_Context ecc;
 
@@ -570,21 +575,18 @@ int main(int argc, char** argv)
         ready.pushKV("mesh_port", UniValue{static_cast<uint64_t>((*mesh)->ListenPort())});
         ready.pushKV("api_port", UniValue{static_cast<uint64_t>((*api)->Port())});
         ready.pushKV("fingerprint", UniValue{(*api)->CertificateFingerprint()});
+#ifdef WIN32
+        ready.pushKV("pid", UniValue{static_cast<int64_t>(::_getpid())});
+#else
         ready.pushKV("pid", UniValue{static_cast<int64_t>(::getpid())});
+#endif
         ready.pushKV("restart", UniValue{restart});
         ready.pushKV("head", UniValue{(*node)->Owner().Head()->Header().height});
         // Written whole under a temporary name and renamed into place: a reader never sees a partial file (review 2026-11-16).
         const fs::path ready_path{opt.datadir / fs::u8path("fm2d.ready")};
-        const fs::path ready_tmp{opt.datadir / fs::u8path("fm2d.ready.tmp")};
-        {
-            std::ofstream out{fs::PathToString(ready_tmp)};
-            out << ready.write() << "\n";
-            out.close();
-            if (!out) return Fail("ready file", Error{ErrorCode::STORAGE_FATAL, "could not write fm2d.ready.tmp"});
+        if (!netio::ReplaceLocalFile(ready_path, ready.write() + "\n", netio::LocalFileAccess::PUBLIC)) {
+            return Fail("ready file", Error{ErrorCode::STORAGE_FATAL, "could not publish fm2d.ready"});
         }
-        std::error_code rename_ec;
-        fs::rename(ready_tmp, ready_path, rename_ec);
-        if (rename_ec) return Fail("ready file", Error{ErrorCode::STORAGE_FATAL, "could not rename fm2d.ready into place"});
     }
     LogInfo("fm2d seat %u ready: mesh %s:%u api %s:%u head %u%s", opt.seat, opt.listen, (*mesh)->ListenPort(), opt.api_bind, (*api)->Port(),
             (*node)->Owner().Head()->Header().height, restart ? " (restarted)" : "");
@@ -599,9 +601,21 @@ int main(int argc, char** argv)
     std::string last_propose_reason;
     bool fenced_logged{false};
     uint64_t last_chain_poll_ms{0};
+    uint64_t last_stop_poll_ms{0};
     int exit_code{0};
     while (!interrupt) {
         const uint64_t now{now_ms()};
+        if (!opt.stop_file.empty() && now - last_stop_poll_ms >= 100) {
+            last_stop_poll_ms = now;
+            if (std::filesystem::exists(opt.stop_file, ec)) {
+                (void)interrupt();
+                break;
+            }
+            if (ec) {
+                exit_code = Fail("stop file", Error{ErrorCode::STORAGE_FATAL, "could not inspect the stop file"});
+                break;
+            }
+        }
         if (now - last_chain_poll_ms >= (native ? 250U : 50U)) {
             last_chain_poll_ms = now;
             if (const Result<bool> fed{feed_chain()}; !fed.has_value()) {

@@ -24,9 +24,8 @@
  * - JournalDirectoryCommit(dir_fd): fsync of an open directory descriptor;
  *   any error is STORAGE_FATAL. CommitDirectory(path) opens the directory,
  *   commits it and closes it; failing to open or close it is fatal too. On
- *   Windows a directory cannot be committed this way; both return Ok() there,
- *   as Bitcoin's DirectoryCommit does (the outline is not built on Windows,
- *   O-24; M4-STO-01 decides).
+ *   Windows FileJournal publishes new segments with a write-through move.
+ *   Windows has no directory-descriptor barrier here.
  *
  * The functions do I/O and are not in a deterministic directory; they hold no
  * lock.

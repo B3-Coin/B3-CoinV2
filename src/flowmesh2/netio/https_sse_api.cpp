@@ -4,11 +4,14 @@
 
 #include <flowmesh2/net/https_sse_api.h>
 
+#include <compat/compat.h>
 #include <flowmesh2/core/action.h>
 #include <flowmesh2/net/stream_hub.h>
 #include <flowmesh2/netio/api_json.h>
+#include <flowmesh2/netio/local_files.h>
 #include <sync.h>
 #include <threadsafety.h>
+#include <util/time.h>
 
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
@@ -25,17 +28,11 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <deque>
 #include <map>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -57,7 +54,6 @@ constexpr int STATUS_SERVICE_UNAVAILABLE{503};
 constexpr int STATUS_GATEWAY_TIMEOUT{504};
 constexpr long TEN_YEARS_SECONDS{3650L * 24 * 60 * 60};
 
-std::once_flag g_evthread_once;
 
 int HttpStatusOf(const Error& error)
 {
@@ -100,36 +96,45 @@ std::string SpkiFingerprint(EVP_PKEY* key)
 
 bool MissingFile(const std::string& path)
 {
-    struct stat info{};
-    return ::lstat(path.c_str(), &info) < 0 && errno == ENOENT;
+    std::error_code error;
+    const auto status{fs::symlink_status(fs::PathFromString(path), error)};
+    return error == std::errc::no_such_file_or_directory || (!error && status.type() == fs::file_type::not_found);
 }
 
-FILE* CreatePem(const std::string& path, mode_t mode)
+template <typename Encode>
+bool SavePem(const std::string& path, netio::LocalFileAccess access, Encode&& encode)
 {
-    const int fd{::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
-    if (fd < 0) return nullptr;
-    FILE* file{::fdopen(fd, "wb")};
-    if (file == nullptr) ::close(fd);
-    return file;
+    BIO* output{BIO_new(BIO_s_mem())};
+    if (!output) return false;
+    const bool encoded{encode(output) == 1};
+    char* text{nullptr};
+    const long bytes{BIO_get_mem_data(output, &text)};
+    const bool written{encoded && bytes > 0 && netio::WriteNewLocalFile(
+        fs::PathFromString(path), std::string_view{text, static_cast<size_t>(bytes)}, access)};
+    if (access == netio::LocalFileAccess::PRIVATE && bytes > 0) OPENSSL_cleanse(text, static_cast<size_t>(bytes));
+    BIO_free(output);
+    return written;
+}
+
+bool LoadDevCert(SSL_CTX* ctx, const std::string& path)
+{
+    FILE* file{netio::OpenLocalFile(fs::PathFromString(path))};
+    if (!file) return false;
+    X509* cert{PEM_read_X509(file, nullptr, nullptr, nullptr)};
+    std::fclose(file);
+    if (!cert) return false;
+    const bool loaded{SSL_CTX_use_certificate(ctx, cert) == 1};
+    X509_free(cert);
+    return loaded;
 }
 
 bool LoadDevKey(SSL_CTX* ctx, const std::string& path)
 {
-    const int fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
-    if (fd < 0) return false;
-    struct stat info{};
-    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || ((info.st_mode & 07777) != 0600 && ::fchmod(fd, 0600) != 0)) {
-        ::close(fd);
-        return false;
-    }
-    FILE* file{::fdopen(fd, "rb")};
-    if (file == nullptr) {
-        ::close(fd);
-        return false;
-    }
+    const auto file{netio::OpenPrivateFile(fs::PathFromString(path), /*tighten_posix_mode=*/true)};
+    if (!file.has_value()) return false;
     // Read the same file whose mode we checked. Dev keys are unencrypted PEM.
-    EVP_PKEY* key{PEM_read_PrivateKey(file, nullptr, [](char*, int, int, void*) { return 0; }, nullptr)};
-    std::fclose(file);
+    EVP_PKEY* key{PEM_read_PrivateKey(*file, nullptr, [](char*, int, int, void*) { return 0; }, nullptr)};
+    std::fclose(*file);
     if (key == nullptr) return false;
     const bool loaded{SSL_CTX_use_PrivateKey(ctx, key) == 1};
     EVP_PKEY_free(key);
@@ -266,28 +271,23 @@ Result<void> HttpsSseApi::Impl::MakeSelfSigned(const std::string& cert_path, con
         if (san != nullptr) X509_EXTENSION_free(san);
     }
     ok = ok && X509_sign(cert, key, EVP_sha256()) > 0;
-    const std::string dir{cfg.self_signed_dir};
-    const std::string fingerprint_path{dir + "/api.fingerprint"};
+    const auto dir{fs::PathFromString(cfg.self_signed_dir)};
     if (ok) {
-        ::mkdir(dir.c_str(), 0700);
-        FILE* cf{CreatePem(cert_path, 0644)};
-        ok = cf != nullptr && PEM_write_X509(cf, cert) == 1;
-        if (cf != nullptr && std::fclose(cf) != 0) ok = false;
+        std::error_code error;
+        fs::create_directories(dir, error);
+        ok = !error && SavePem(cert_path, netio::LocalFileAccess::PUBLIC, [cert](BIO* output) {
+            return PEM_write_bio_X509(output, cert);
+        });
     }
     if (ok) {
-        // The key file is private from its creation (mode 0600 at open), not world-readable until a chmod (review 2026-11-16, R11).
-        FILE* kf{CreatePem(key_path, 0600)};
-        ok = kf != nullptr && PEM_write_PrivateKey(kf, key, nullptr, nullptr, 0, nullptr, nullptr) == 1;
-        if (kf != nullptr && std::fclose(kf) != 0) ok = false;
+        ok = SavePem(key_path, netio::LocalFileAccess::PRIVATE, [key](BIO* output) {
+            return PEM_write_bio_PrivateKey(output, key, nullptr, nullptr, 0, nullptr, nullptr);
+        });
     }
     if (ok) {
         ok = SSL_CTX_use_certificate(ctx, cert) == 1 && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
         fingerprint = SpkiFingerprint(key);
-        FILE* ff{std::fopen(fingerprint_path.c_str(), "wb")};
-        if (ff != nullptr) {
-            std::fputs((fingerprint + "\n").c_str(), ff);
-            std::fclose(ff);
-        }
+        (void)netio::ReplaceLocalFile(dir / fs::u8path("api.fingerprint"), fingerprint + "\n", netio::LocalFileAccess::PUBLIC);
     }
     X509_free(cert);
     EVP_PKEY_free(key);
@@ -309,7 +309,8 @@ Result<void> HttpsSseApi::Impl::SetupTls()
     const std::string key_path{use_dev_files ? cfg.self_signed_dir + "/api.key" : cfg.key_file};
     // Only a new datadir needs a new identity. A partial or invalid pair is a startup error.
     if (use_dev_files && MissingFile(cert_path) && MissingFile(key_path)) return MakeSelfSigned(cert_path, key_path);
-    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
+    const bool cert_loaded{use_dev_files ? LoadDevCert(ctx, cert_path) : SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) == 1};
+    if (!cert_loaded) return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
     const bool key_loaded{use_dev_files ? LoadDevKey(ctx, key_path) : SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) == 1};
     if (!key_loaded || SSL_CTX_check_private_key(ctx) != 1) {
         return Error{ErrorCode::INVALID_INPUT, HTTPS_CERTIFICATE};
@@ -323,7 +324,12 @@ Result<void> HttpsSseApi::Impl::SetupTls()
 
 Result<void> HttpsSseApi::Impl::Start()
 {
-    std::call_once(g_evthread_once, [] { evthread_use_pthreads(); });
+#ifdef WIN32
+    static const int thread_init{evthread_use_windows_threads()};
+#else
+    static const int thread_init{evthread_use_pthreads()};
+#endif
+    if (thread_init != 0) return Error{ErrorCode::STORAGE_FATAL, HTTPS_BIND};
     base = event_base_new();
     if (base == nullptr) return Error{ErrorCode::STORAGE_FATAL, HTTPS_BIND};
     http = evhttp_new(base);
@@ -339,7 +345,7 @@ Result<void> HttpsSseApi::Impl::Start()
     const evutil_socket_t fd{evhttp_bound_socket_get_fd(bound)};
     sockaddr_storage storage{};
     socklen_t len{sizeof(storage)};
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&storage), &len) == 0) {
+    if (getsockname(static_cast<SOCKET>(fd), reinterpret_cast<sockaddr*>(&storage), &len) == 0) {
         if (storage.ss_family == AF_INET) {
             port = ntohs(reinterpret_cast<sockaddr_in*>(&storage)->sin_port);
         } else if (storage.ss_family == AF_INET6) {
@@ -351,7 +357,7 @@ Result<void> HttpsSseApi::Impl::Start()
     if (wake == nullptr || timer == nullptr) return Error{ErrorCode::STORAGE_FATAL, HTTPS_BIND};
     event_add(wake, nullptr);
     const uint64_t period_ms{std::clamp<uint64_t>(cfg.heartbeat_ms / 4, 20, 250)};
-    timeval period{static_cast<time_t>(period_ms / 1000), static_cast<suseconds_t>((period_ms % 1000) * 1000)};
+    const timeval period{MillisToTimeval(static_cast<int64_t>(period_ms))};
     event_add(timer, &period);
     {
         LOCK(mutex);

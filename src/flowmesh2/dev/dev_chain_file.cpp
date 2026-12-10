@@ -3,14 +3,17 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <flowmesh2/dev/dev_chain_file.h>
+#include <flowmesh2/storage/journal_commit.h>
 
 #include <crc32c/crc32c.h>
 #include <crypto/sha256.h>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#ifdef WIN32
+#include <io.h>
+#endif
 
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -56,23 +59,24 @@ Result<std::vector<DevChainBlock>> ParseRecords(const std::vector<unsigned char>
 
 Result<std::vector<unsigned char>> ReadWhole(const fs::path& file)
 {
-    const int fd{::open(fs::PathToString(file).c_str(), O_RDONLY)};
-    if (fd < 0) {
+#ifdef WIN32
+    std::FILE* stream{_wfopen(file.c_str(), L"rb")};
+#else
+    std::FILE* stream{std::fopen(file.c_str(), "rb")};
+#endif
+    if (!stream) {
         if (errno == ENOENT) return Ok(std::vector<unsigned char>{});
         return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_OPEN};
     }
     std::vector<unsigned char> bytes;
     unsigned char buf[65536];
     for (;;) {
-        const ssize_t n{::read(fd, buf, sizeof(buf))};
-        if (n < 0) {
-            ::close(fd);
-            return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_OPEN};
-        }
-        if (n == 0) break;
+        const size_t n{std::fread(buf, 1, sizeof(buf), stream)};
         bytes.insert(bytes.end(), buf, buf + n);
+        if (n != sizeof(buf)) break;
     }
-    ::close(fd);
+    const bool ok{std::ferror(stream) == 0};
+    if (std::fclose(stream) != 0 || !ok) return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_OPEN};
     return Ok(std::move(bytes));
 }
 
@@ -138,22 +142,20 @@ Result<void> AppendDevChainBlock(const fs::path& file, const DevChainBlock& bloc
     PutU32(record, static_cast<uint32_t>(payload->size()));
     PutU32(record, crc32c::Crc32c(payload->data(), payload->size()));
     record.insert(record.end(), payload->begin(), payload->end());
-    const int fd{::open(fs::PathToString(file).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644)};
-    if (fd < 0) return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_OPEN};
-    size_t written{0};
-    while (written < record.size()) {
-        const ssize_t n{::write(fd, record.data() + written, record.size() - written)};
-        if (n <= 0) {
-            ::close(fd);
-            return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_WRITE};
-        }
-        written += static_cast<size_t>(n);
-    }
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_WRITE};
-    }
-    ::close(fd);
+#ifdef WIN32
+    std::FILE* stream{_wfopen(file.c_str(), L"ab")};
+#else
+    std::FILE* stream{std::fopen(file.c_str(), "ab")};
+#endif
+    if (!stream) return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_OPEN};
+#ifdef WIN32
+    const int fd{_fileno(stream)};
+#else
+    const int fd{fileno(stream)};
+#endif
+    const bool ok{std::fwrite(record.data(), 1, record.size(), stream) == record.size() &&
+                  std::fflush(stream) == 0 && storage::JournalCommit(fd).has_value()};
+    if (std::fclose(stream) != 0 || !ok) return Error{ErrorCode::STORAGE_FATAL, DEVCHAIN_WRITE};
     return Ok();
 }
 

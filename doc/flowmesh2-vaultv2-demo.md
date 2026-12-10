@@ -4,6 +4,22 @@ The demo starts four B3 test nodes and four FlowMesh seats on one computer.
 It creates throwaway wallets, generates test coins locally, and keeps network
 traffic on your computer. It uses a single checkout and build directory.
 
+## Download a GitHub Actions build
+
+Open the latest successful run of [Rebirth VaultV2 preview builds](https://github.com/B3-Coin/B3-CoinV2/actions/workflows/rebirth-vaultv2-preview.yml).
+Under **Artifacts**, choose macOS arm64 for Apple Silicon, macOS x86_64 for an
+Intel Mac, or Windows x86_64. The macOS builds require macOS 15 or later.
+Extract the GitHub download, then extract the preview ZIP inside it.
+`BUILD-INFO.json` records the source commit and the hashes of the bundled tools.
+
+With Python 3.10 or later, open a terminal in the extracted preview folder and run:
+
+```sh
+python3 -B run-demo.py
+```
+
+On Windows, use `python -B run-demo.py` from PowerShell.
+
 ## Get the source
 
 ```sh

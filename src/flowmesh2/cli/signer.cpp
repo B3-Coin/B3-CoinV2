@@ -5,12 +5,9 @@
 #include <flowmesh2/cli/signer.h>
 
 #include <flowmesh2/netio/api_json.h>
+#include <flowmesh2/netio/local_files.h>
 #include <random.h>
 #include <support/cleanse.h>
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <array>
 #include <optional>
@@ -29,13 +26,7 @@ Result<ClientKey> ClientKey::Generate(const fs::path& file)
     std::copy(key.begin(), key.end(), reinterpret_cast<std::byte*>(bytes.data()));
     std::string line{netio::ToHex(bytes) + "\n"};
     memory_cleanse(bytes.data(), bytes.size());
-    const int fd{::open(fs::PathToString(file).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)};
-    if (fd < 0) {
-        memory_cleanse(line.data(), line.size());
-        return Error{ErrorCode::STORAGE_FATAL, KEY_WRITE};
-    }
-    const bool ok{::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()) && ::fsync(fd) == 0};
-    ::close(fd);
+    const bool ok{netio::WriteNewLocalFile(file, line, netio::LocalFileAccess::PRIVATE)};
     memory_cleanse(line.data(), line.size());
     if (!ok) return Error{ErrorCode::STORAGE_FATAL, KEY_WRITE};
     return Ok(ClientKey{key});
@@ -43,17 +34,22 @@ Result<ClientKey> ClientKey::Generate(const fs::path& file)
 
 Result<ClientKey> ClientKey::Load(const fs::path& file)
 {
-    struct stat st{};
-    if (::stat(fs::PathToString(file).c_str(), &st) != 0) return Error{ErrorCode::DECODE, KEY_FILE};
-    if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) return Error{ErrorCode::INVALID_INPUT, KEY_MODE};
-    // Read with the C API into one fixed buffer, so no library copy of the secret survives this function.
-    const int fd{::open(fs::PathToString(file).c_str(), O_RDONLY)};
-    if (fd < 0) return Error{ErrorCode::DECODE, KEY_FILE};
+    const auto opened{netio::OpenPrivateFile(file)};
+    if (!opened.has_value()) {
+        if (opened.error().code == ErrorCode::INVALID_INPUT) return Error{ErrorCode::INVALID_INPUT, KEY_MODE};
+        return Error{ErrorCode::DECODE, KEY_FILE};
+    }
+    // Read from the same file whose ownership and permissions were checked.
     std::array<char, 128> text{};
-    const ssize_t got{::read(fd, text.data(), text.size())};
-    ::close(fd);
-    if (got <= 0 || static_cast<size_t>(got) == text.size()) return Error{ErrorCode::DECODE, KEY_FILE}; // a key file is 65 bytes
-    std::string_view hex{text.data(), static_cast<size_t>(got)};
+    std::setvbuf(*opened, nullptr, _IONBF, 0);
+    const size_t got{std::fread(text.data(), 1, text.size(), *opened)};
+    const bool read{std::ferror(*opened) == 0 && got != 0 && got != text.size()};
+    std::fclose(*opened);
+    if (!read) {
+        memory_cleanse(text.data(), text.size());
+        return Error{ErrorCode::DECODE, KEY_FILE};
+    }
+    std::string_view hex{text.data(), got};
     while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.remove_suffix(1);
     std::optional<std::vector<unsigned char>> bytes{netio::FromHex(hex)};
     memory_cleanse(text.data(), text.size());
