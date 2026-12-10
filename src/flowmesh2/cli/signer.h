@@ -30,9 +30,9 @@ namespace flowmesh2::cli {
 
 inline constexpr std::string_view KEY_FILE{"the key file is not 32 bytes of hex"};           //!< (DECODE)
 inline constexpr std::string_view KEY_INVALID{"the key file holds no valid secp256k1 secret"}; //!< (INVALID_INPUT)
-inline constexpr std::string_view KEY_MODE{"the key file is readable by others; chmod 600 it"};  //!< (INVALID_INPUT)
+inline constexpr std::string_view KEY_MODE{"the key file must be private and owned by the current user"}; //!< (INVALID_INPUT)
 inline constexpr std::string_view KEY_EXISTS{"the key file exists; not overwriting a key"};    //!< (INVALID_INPUT)
-inline constexpr std::string_view KEY_WRITE{"the key file could not be written"};             //!< (STORAGE_FATAL)
+inline constexpr std::string_view KEY_WRITE_FAILED{"the key file could not be written"};       //!< (STORAGE_FATAL)
 inline constexpr std::string_view KEY_SIGN{"BIP340 signing failed"};                          //!< (INVARIANT)
 
 class ClientKey

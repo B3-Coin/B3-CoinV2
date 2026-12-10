@@ -28,7 +28,7 @@ Result<ClientKey> ClientKey::Generate(const fs::path& file)
     memory_cleanse(bytes.data(), bytes.size());
     const bool ok{netio::WriteNewLocalFile(file, line, netio::LocalFileAccess::PRIVATE)};
     memory_cleanse(line.data(), line.size());
-    if (!ok) return Error{ErrorCode::STORAGE_FATAL, KEY_WRITE};
+    if (!ok) return Error{ErrorCode::STORAGE_FATAL, KEY_WRITE_FAILED};
     return Ok(ClientKey{key});
 }
 
