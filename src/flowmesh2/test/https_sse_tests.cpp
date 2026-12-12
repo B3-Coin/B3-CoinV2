@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <flowmesh2/cli/https_client.h>
 #include <flowmesh2/core/facts.h>
 #include <flowmesh2/net/https_sse_api.h>
 #include <flowmesh2/netio/api_json.h>
@@ -24,17 +25,21 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -107,39 +112,59 @@ public:
         return Parse(raw);
     }
     //! Open a stream and read until `until` appears in the decoded body or the limit passes; the connection stays open.
-    std::string Stream(const std::string& path, const std::string& until, std::chrono::milliseconds limit)
+    std::string Stream(const std::string& path, std::string_view until, std::chrono::milliseconds limit)
     {
         Disconnect();
         Connect();
         BOOST_REQUIRE(m_connected);
         const std::string request{"GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"};
         BOOST_REQUIRE(BIO_write(m_bio, request.data(), static_cast<int>(request.size())) == static_cast<int>(request.size()));
-        std::string raw;
-        char buf[4096];
-        const auto deadline{std::chrono::steady_clock::now() + limit};
-        while (std::chrono::steady_clock::now() < deadline) {
-            const int n{BIO_read(m_bio, buf, sizeof(buf))};
-            if (n <= 0) break;
-            raw.append(buf, static_cast<size_t>(n));
-            if (DecodeChunked(raw).find(until) != std::string::npos) break;
-        }
-        return DecodeChunked(raw);
+        BOOST_REQUIRE(BIO_get_fd(m_bio, &m_stream_fd) >= 0);
+        BOOST_REQUIRE(BIO_socket_nbio(m_stream_fd, 1) == 1);
+        return ReadStreamUntil(until, limit);
     }
 
-    //! Read what the open stream connection delivers within `limit` (decoded chunks); the connection stays open.
-    std::string ReadMore(std::chrono::milliseconds limit)
+    std::string ReadStreamEnd(std::chrono::milliseconds limit)
     {
-        if (!m_connected) return {};
-        std::string raw;
+        std::string events{ReadStreamUntil({}, limit)};
+        BOOST_CHECK(m_chunks.Done());
+        return events;
+    }
+
+private:
+    //! Read complete SSE events without losing any partial HTTP chunk or SSE event between calls.
+    std::string ReadStreamUntil(std::string_view until, std::chrono::milliseconds limit)
+    {
+        if (m_stream_fd < 0) return {};
         char buf[4096];
         const auto deadline{std::chrono::steady_clock::now() + limit};
-        while (std::chrono::steady_clock::now() < deadline) {
+        while (!m_chunks.Done() && !m_chunks.Malformed()) {
+            if (!until.empty() && CompleteEvents().find(until) != std::string_view::npos) break;
+            const auto remaining{std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())};
+            if (remaining.count() <= 0) break;
             const int n{BIO_read(m_bio, buf, sizeof(buf))};
-            if (n <= 0) break;
-            raw.append(buf, static_cast<size_t>(n));
-            if (raw.find("event: gap") != std::string::npos || raw.find("\r\n0\r\n") != std::string::npos) break;
+            if (n <= 0) {
+                if (!BIO_should_retry(m_bio)) break;
+                pollfd socket{m_stream_fd, static_cast<short>(BIO_should_write(m_bio) ? POLLOUT : POLLIN), 0};
+                const int ready{::poll(&socket, 1, static_cast<int>(remaining.count()))};
+                if (ready == 0 || (ready < 0 && errno != EINTR)) break;
+                continue;
+            }
+            std::string_view bytes{buf, static_cast<size_t>(n)};
+            if (!m_stream_head_done) {
+                m_stream_head.append(bytes);
+                const size_t end{m_stream_head.find("\r\n\r\n")};
+                if (end == std::string::npos) continue;
+                BOOST_REQUIRE_EQUAL(Parse(m_stream_head).status, 200);
+                m_stream_head_done = true;
+                bytes = std::string_view{m_stream_head}.substr(end + 4);
+            }
+            m_chunks.Feed(bytes);
         }
-        return DecodeChunks(raw);
+        BOOST_CHECK(!m_chunks.Malformed());
+        std::string events{CompleteEvents()};
+        m_chunks.Take(events.size());
+        return events;
     }
 
     static Response Parse(const std::string& raw)
@@ -149,34 +174,24 @@ public:
         if (end == std::string::npos) return out;
         out.headers = raw.substr(0, end);
         if (out.headers.size() > 12) out.status = std::atoi(out.headers.substr(9, 3).c_str());
-        const std::string rest{raw.substr(end + 4)};
-        out.body = out.headers.find("Transfer-Encoding: chunked") != std::string::npos ? DecodeChunks(rest) : rest;
-        return out;
-    }
-    //! The decoded body of a (possibly partial) chunked response.
-    static std::string DecodeChunked(const std::string& raw)
-    {
-        const size_t end{raw.find("\r\n\r\n")};
-        if (end == std::string::npos) return {};
-        return DecodeChunks(raw.substr(end + 4));
-    }
-    static std::string DecodeChunks(const std::string& data)
-    {
-        std::string out;
-        size_t pos{0};
-        for (;;) {
-            const size_t line_end{data.find("\r\n", pos)};
-            if (line_end == std::string::npos) break;
-            const size_t size{static_cast<size_t>(std::strtoul(data.substr(pos, line_end - pos).c_str(), nullptr, 16))};
-            if (size == 0) break;
-            if (line_end + 2 + size > data.size()) break;
-            out += data.substr(line_end + 2, size);
-            pos = line_end + 2 + size + 2;
+        const std::string_view rest{std::string_view{raw}.substr(end + 4)};
+        if (out.headers.find("Transfer-Encoding: chunked") != std::string::npos) {
+            cli::ChunkDecoder chunks;
+            chunks.Feed(rest);
+            out.body = chunks.Decoded();
+        } else {
+            out.body = rest;
         }
         return out;
     }
 
-private:
+    std::string_view CompleteEvents() const
+    {
+        const std::string_view decoded{m_chunks.Decoded()};
+        const size_t end{decoded.rfind("\n\n")};
+        return decoded.substr(0, end == std::string_view::npos ? 0 : end + 2);
+    }
+
     void Connect()
     {
         if (m_bio != nullptr) return;
@@ -201,6 +216,10 @@ private:
         m_ctx = nullptr;
         m_ssl = nullptr;
         m_connected = false;
+        m_stream_fd = -1;
+        m_stream_head.clear();
+        m_stream_head_done = false;
+        m_chunks = {};
     }
 
     uint16_t m_port;
@@ -210,6 +229,10 @@ private:
     BIO* m_bio{nullptr};
     SSL* m_ssl{nullptr};
     bool m_connected{false};
+    int m_stream_fd{-1};
+    std::string m_stream_head;
+    bool m_stream_head_done{false};
+    cli::ChunkDecoder m_chunks;
 };
 
 UniValue Json(const std::string& text)
@@ -219,11 +242,44 @@ UniValue Json(const std::string& text)
     return value;
 }
 
+//! Control event delivery while letting the real hub publish and report gaps.
+class PausableStreamApi final : public ClientApi
+{
+public:
+    explicit PausableStreamApi(ClientApi& backend) : m_backend{backend} {}
+
+    void SetStreamDelivery(bool deliver)
+    {
+        std::lock_guard lock{m_mutex};
+        m_deliver = deliver;
+    }
+
+    Result<RequestId> Submit(std::span<const unsigned char> frame) override { return m_backend.Submit(frame); }
+    Result<RequestId> SubmitStatus(const ActionV2& action) override { return m_backend.SubmitStatus(action); }
+    Result<RequestId> SubmitHealth() override { return m_backend.SubmitHealth(); }
+    std::optional<ApiReply> TakeReply(RequestId id) override { return m_backend.TakeReply(id); }
+    Result<ActionStatusReply> GetAction(const ActionV2& action) const override { return m_backend.GetAction(action); }
+    Result<read::AccountReply> GetState(const AccountId& id) const override { return m_backend.GetState(id); }
+    Result<StreamId> Subscribe(const StreamRequest& request) override { return m_backend.Subscribe(request); }
+    Result<std::vector<StreamEvent>> TakeEvents(StreamId id, size_t max) override
+    {
+        std::lock_guard lock{m_mutex};
+        return m_backend.TakeEvents(id, m_deliver ? max : 0);
+    }
+    Result<void> Unsubscribe(StreamId id) override { return m_backend.Unsubscribe(id); }
+
+private:
+    ClientApi& m_backend;
+    std::mutex m_mutex;
+    bool m_deliver{true};
+};
+
 struct Rig {
     TraceRecorder trace;
     std::unique_ptr<SimNode> node;
     std::optional<SimClient> alice;
     std::optional<SimClient> bob;
+    std::optional<PausableStreamApi> backend;
     std::unique_ptr<HttpsSseApi> api;
     std::atomic<bool> pumping{true};
     std::thread pumper;
@@ -261,7 +317,7 @@ struct Rig {
         config.dev_self_signed = true;
         config.self_signed_dir = fs::PathToString(dir);
         if (config.heartbeat_ms == 1'000) config.heartbeat_ms = 150;
-        Result<std::unique_ptr<HttpsSseApi>> served{HttpsSseApi::Create(config, node->Api())};
+        Result<std::unique_ptr<HttpsSseApi>> served{HttpsSseApi::Create(config, backend.emplace(node->Api()))};
         RequireOk(served, "HttpsSseApi::Create");
         api = std::move(served).value();
         StartPumper();
@@ -504,16 +560,18 @@ BOOST_AUTO_TEST_CASE(a_gap_closes_streams_cleanly_and_new_readers_are_served)
     BOOST_CHECK(one.Stream("/v2/stream?channel=slots", "event: snapshot", std::chrono::milliseconds{3'000}).find("event: snapshot") != std::string::npos);
     BOOST_CHECK(two.Stream("/v2/stream?channel=slots", "event: snapshot", std::chrono::milliseconds{3'000}).find("event: snapshot") != std::string::npos);
     BOOST_CHECK_EQUAL(rig.api->Status().streams, 2U);
-    // No pump while twelve slots are sealed: both queues overflow the cap of eight.
+    // Hold delivery across the HTTPS timer's own pumps, so both queues overflow the cap of eight.
     rig.pumping = false;
     if (rig.pumper.joinable()) rig.pumper.join();
+    rig.backend->SetStreamDelivery(false);
     for (int i{0}; i < 12; ++i) RequireOk(rig.node->SealSlot(), "SealSlot");
+    rig.backend->SetStreamDelivery(true);
     rig.api->Notify();
     const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{5}};
     while (rig.api->Status().streams > 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds{5});
     BOOST_CHECK_EQUAL(rig.api->Status().streams, 0U);
-    BOOST_CHECK(one.ReadMore(std::chrono::milliseconds{2'000}).find("event: gap") != std::string::npos);
-    BOOST_CHECK(two.ReadMore(std::chrono::milliseconds{2'000}).find("event: gap") != std::string::npos);
+    BOOST_CHECK(one.ReadStreamEnd(std::chrono::milliseconds{2'000}).find("event: gap\n") != std::string::npos);
+    BOOST_CHECK(two.ReadStreamEnd(std::chrono::milliseconds{2'000}).find("event: gap\n") != std::string::npos);
     rig.StartPumper();
     TlsClient later{port, TLS1_3_VERSION, TLS1_3_VERSION};
     BOOST_CHECK(later.Stream("/v2/stream?channel=slots", "event: snapshot", std::chrono::milliseconds{3'000}).find("event: snapshot") != std::string::npos);
@@ -545,7 +603,7 @@ BOOST_AUTO_TEST_CASE(a_slow_reader_holds_events_in_the_hub_not_in_memory)
     BOOST_CHECK_EQUAL(rig.api->Status().streams, 0U);
     // Bounded by the cap plus one round of events; the lag itself stayed in the hub.
     BOOST_CHECK_LE(most_queued, config.stream_output_bytes + 64 * 1024);
-    BOOST_CHECK(slow.ReadMore(std::chrono::milliseconds{3'000}).find("event: gap") != std::string::npos);
+    BOOST_CHECK(slow.ReadStreamEnd(std::chrono::milliseconds{3'000}).find("event: gap\n") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(stop_right_after_create_returns)
