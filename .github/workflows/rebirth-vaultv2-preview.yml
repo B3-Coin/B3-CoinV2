@@ -24,7 +24,7 @@ env:
 jobs:
   publish:
     name: Publish verified VaultV2 preview
-    # Opt in on rebirth-integration with a commit trailer:
+    # Push a tag for the tested commit, then opt in on rebirth-integration:
     # VaultV2-Preview-Release: rebirth-vaultv2-preview.<number> <successful build run ID>
     if: >-
       github.event_name == 'push' &&

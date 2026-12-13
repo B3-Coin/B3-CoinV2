@@ -112,9 +112,9 @@ def release_assets(release, expected):
 
 
 def publish(repo, tag, source, build_url, assets):
-    existing_tag = tag_commit(tag)
-    if existing_tag is not None and existing_tag != source:
-        raise ValueError(f"Release tag {tag} already points to another commit")
+    # The Actions token cannot create a tag for a commit with workflow changes.
+    if tag_commit(tag) != source:
+        raise ValueError(f"Release tag {tag} must already point to the verified commit {source}")
     expected = {asset.name: f"sha256:{sha256(asset)}" for asset in assets}
     pages = api(f"{repo}/releases?per_page=100", "--paginate", "--slurp")
     matches = [release for page in pages for release in page if release["tag_name"] == tag]
@@ -124,7 +124,7 @@ def publish(repo, tag, source, build_url, assets):
         release = matches[0]
     else:
         version = tag.rsplit(".", 1)[1]
-        release = api(f"{repo}/releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"target_commitish={source}",
+        release = api(f"{repo}/releases", "-X", "POST", "-f", f"tag_name={tag}",
                       "-f", f"name=FlowMesh Rebirth VaultV2 Preview {version}", "-F", "draft=true", "-F", "prerelease=true",
                       "-f", "make_latest=false", "-f",
                       f"body=Local VaultV2 regtest preview at `{source}`. Extract the ZIP for your platform and see its README.\n\n"
@@ -138,7 +138,7 @@ def publish(repo, tag, source, build_url, assets):
         if release_assets(api(endpoint), expected) != expected:
             raise ValueError("The draft does not have all six verified assets")
         release = api(endpoint, "-X", "PATCH", "-F", "draft=false", "-F", "prerelease=true",
-                      "-f", "make_latest=false", "-f", f"target_commitish={source}")
+                      "-f", "make_latest=false")
     if (release["draft"] or not release["prerelease"] or release_assets(release, expected) != expected or
             tag_commit(tag) != source):
         raise ValueError("Published release did not match the verified source and assets")
