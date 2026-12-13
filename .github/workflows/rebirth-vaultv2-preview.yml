@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: rebirth-vaultv2-preview-${{ github.ref }}
-  cancel-in-progress: true
+  group: rebirth-vaultv2-preview-${{ github.ref }}-${{ contains(github.event.head_commit.message, 'VaultV2-Preview-Release:') && 'publish' || 'build' }}
+  cancel-in-progress: ${{ !contains(github.event.head_commit.message, 'VaultV2-Preview-Release:') }}
 
 env:
   VAULTV2_CONFIGURE: >-
@@ -22,8 +22,34 @@ env:
   VAULTV2_TARGETS: b3coind b3coin-cli fm2_daemon fm2_keygen fm2_cli
 
 jobs:
+  publish:
+    name: Publish verified VaultV2 preview
+    # Opt in on rebirth-integration with a commit trailer:
+    # VaultV2-Preview-Release: rebirth-vaultv2-preview.<number> <successful build run ID>
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/rebirth-integration' &&
+      contains(github.event.head_commit.message, 'VaultV2-Preview-Release:')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify packages and publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B contrib/flowmesh2/publish_preview.py
+
   macos:
     name: macOS ${{ matrix.arch }}
+    if: >-
+      github.event_name != 'push' ||
+      github.ref != 'refs/heads/rebirth-integration' ||
+      !contains(github.event.head_commit.message, 'VaultV2-Preview-Release:')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -100,6 +126,10 @@ jobs:
 
   windows-build:
     name: Compile Windows x64 tools
+    if: >-
+      github.event_name != 'push' ||
+      github.ref != 'refs/heads/rebirth-integration' ||
+      !contains(github.event.head_commit.message, 'VaultV2-Preview-Release:')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
